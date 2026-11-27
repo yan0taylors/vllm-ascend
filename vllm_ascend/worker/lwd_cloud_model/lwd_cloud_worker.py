@@ -46,6 +46,7 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import (
     LwdHostStageSlotBusy,
 )
 from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
+from vllm_ascend.worker.lwd_debug.lwd_perf_trace import lwd_perf_trace
 
 if TYPE_CHECKING:
     from typing import Any
@@ -80,6 +81,8 @@ class LwdCloudWorker(LwdWorkerBase):
             raise RuntimeError("LWD data plane requires the V1 model runner; use_v2_model_runner is not supported")
         self.model_config.enable_prompt_embeds = True
         self.model_runner = LwdCloudModelRunner(self.vllm_config, self.device, worker=self)
+        lwd_perf_trace().set_role("cloud", self.rank)
+        lwd_perf_trace().install()
         self._init_lwd_data_plane()
         import torch.distributed as dist
 
@@ -694,6 +697,7 @@ class LwdCloudWorker(LwdWorkerBase):
         # connection's device meta behind its per-step ready event, keeping
         # this worker thread free to prepare and execute subsequent steps.
         payloads = self.model_runner.take_lwd_pending_down_payload()
+        frames = 0
         if payloads:
             is_driver = get_tp_group().is_first_rank
             carriers = []
@@ -707,6 +711,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 req_ids = payload.req_ids
                 seqno = self._lwd_next_down_seqno(connection)
                 if connection in self._lwd_early_recv_connections:
+                    frames += 1
                     lwd_logger.info(
                         "[Lwd][cloud-worker] DOWN send connection=%s seqno=%d numel=%d",
                         connection,
@@ -749,6 +754,8 @@ class LwdCloudWorker(LwdWorkerBase):
                 # The events belong to this output generation and must be
                 # consumed before the output crosses the process boundary.
                 target.lwd_meta_ready_events = ready_events
+        trace = lwd_perf_trace()
+        trace.cloud_collect_done(trace.last_collect_ms, (time.monotonic() - _t_sample) * 1000.0, frames)
         return output
 
     # ------------------------------------------------------------------ #

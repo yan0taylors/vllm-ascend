@@ -31,6 +31,7 @@ from vllm_ascend.distributed.lwd_data_plane.lwd_types import (
     connection_from,
 )
 from vllm_ascend.worker.lwd_base_model.lwd_base_model_runner import LwdBaseModelRunner
+from vllm_ascend.worker.lwd_debug.lwd_perf_trace import lwd_perf_trace
 from vllm_ascend.worker.lwd_edge_model.lwd_edge_mm_cache import LwdEdgeMmCache
 from vllm_ascend.worker.lwd_hash.lwd_hash_tables import load_tid2eid_tables
 from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
@@ -254,6 +255,7 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
             seqno=seqno,
         )
         self._lwd_submit_up_send(request)
+        lwd_perf_trace().edge_embed_done(seqno, len(flat_token_ids), time.monotonic() - _t0)
         # [Lwd][perf] TTFT probes: forward = the embed forward;
         # submit_send = snapshot clone + broadcast submit (including the
         # bridge's handle.wait) — if the UP world broadcast is waiting on
@@ -401,6 +403,16 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
             sampled_token_ids.append(flat_ids[off : off + accept])
             off += len(ranks)
         _t_sel = time.monotonic()
+        lwd_perf_trace().edge_unembed_done(
+            connection.dp_idx,
+            seqno,
+            len(batch_meta.req_ids),
+            _t_post - _t0,
+            _t_tensor - _t_post,
+            _t_lm - _t_tensor,
+            _t_sel - _t_lm,
+            _t_sel - _t0,
+        )
         # [Lwd][perf] Temporary probes attributing single-request latency:
         # post_recv = posting the irecv; wait_tensor = waiting for the
         # tensor to land (network); lm_head = the vocabulary forward

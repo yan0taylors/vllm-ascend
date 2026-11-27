@@ -49,6 +49,7 @@ class LwdBaseModelRunner(NPUModelRunner):
                 dtype=dtype,
                 min_capacity=min_capacity,
                 device=self.device if device_mirror else None,
+                name=name,
             )
             self._lwd_staging_rings[name] = ring
         return ring

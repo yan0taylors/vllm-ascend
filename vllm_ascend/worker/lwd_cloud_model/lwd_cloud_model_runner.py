@@ -43,6 +43,7 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_mtp_proposer import (
     LwdMultiKVCacheGroupMTPProposer,
 )
 from vllm_ascend.worker.lwd_cloud_model.lwd_token_rank import LwdTokenRankEncoder
+from vllm_ascend.worker.lwd_debug.lwd_perf_trace import lwd_perf_trace
 from vllm_ascend.worker.lwd_hash.lwd_hash_routing import (
     LwdHashRoutingState,
     hash_layer_count,
@@ -1343,6 +1344,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     [r for i, r in enumerate(batch_req_ids) if group_valid[i]],
                 )
             )
+        lwd_perf_trace().note_collect((time.monotonic() - _t0) * 1000.0)
         return payloads
 
     def _lwd_pack_plain_down_rows(
