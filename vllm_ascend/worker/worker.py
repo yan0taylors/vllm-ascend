@@ -877,6 +877,11 @@ class NPUWorker(WorkerBase):
             )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        # [azy] no-op unless VLLM_LWD_PERF_TRACE=1; a centralized run and the
+        # LWD cloud then report the same per-step numbers.
+        from vllm_ascend.worker.lwd_debug.lwd_perf_trace import lwd_perf_trace
+
+        lwd_perf_trace().set_role("base", self.rank, self.vllm_config)
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
         if not self.model_config.enforce_eager:

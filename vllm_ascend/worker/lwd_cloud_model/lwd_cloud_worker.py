@@ -45,6 +45,7 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import (
     LwdHostStager,
     LwdHostStageSlotBusy,
 )
+from vllm_ascend.worker.lwd_debug.lwd_perf_trace import lwd_perf_trace
 from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 if TYPE_CHECKING:
@@ -80,6 +81,8 @@ class LwdCloudWorker(LwdWorkerBase):
             raise RuntimeError("LWD data plane requires the V1 model runner; use_v2_model_runner is not supported")
         self.model_config.enable_prompt_embeds = True
         self.model_runner = LwdCloudModelRunner(self.vllm_config, self.device, worker=self)
+        # [azy] no-op unless VLLM_LWD_PERF_TRACE=1.
+        lwd_perf_trace().set_role("cloud", self.rank, self.vllm_config)
         self._init_lwd_data_plane()
         import torch.distributed as dist
 
@@ -749,6 +752,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 # The events belong to this output generation and must be
                 # consumed before the output crosses the process boundary.
                 target.lwd_meta_ready_events = ready_events
+        lwd_perf_trace().sample_returned()
         return output
 
     # ------------------------------------------------------------------ #

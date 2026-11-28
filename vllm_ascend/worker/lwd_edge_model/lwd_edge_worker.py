@@ -19,6 +19,7 @@ from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
 from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_ascend.worker.lwd_base_model.lwd_worker_base import LwdWorkerBase
+from vllm_ascend.worker.lwd_debug.lwd_perf_trace import lwd_perf_trace
 from vllm_ascend.worker.lwd_edge_model.lwd_edge_model_runner import (
     LwdEdgeModelRunner,
 )
@@ -42,6 +43,8 @@ class LwdEdgeWorker(LwdWorkerBase):
             worker=self,
         )
         self._init_lwd_data_plane()
+        # [azy] no-op unless VLLM_LWD_PERF_TRACE=1.
+        lwd_perf_trace().set_role("edge", self.rank, self.vllm_config)
         lwd_logger.info(
             "[lwd-edge] worker ready: duplex channels (UP/DOWN) initialized on global rank=%d",
             self.rank,
@@ -71,6 +74,8 @@ class LwdEdgeWorker(LwdWorkerBase):
         return CompilationTimes(language_model=0.0, encoder=0.0)
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
+        # [azy] no-op unless VLLM_LWD_PERF_TRACE=1.
+        lwd_perf_trace().edge_tick()
         self.comm_service.poll_completions()
         lwd_batch = scheduler_output.lwd_batch
         # Per-request edge state lifecycle: when a request finishes (abort

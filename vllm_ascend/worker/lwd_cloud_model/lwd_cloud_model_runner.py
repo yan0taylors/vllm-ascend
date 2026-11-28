@@ -43,6 +43,7 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_mtp_proposer import (
     LwdMultiKVCacheGroupMTPProposer,
 )
 from vllm_ascend.worker.lwd_cloud_model.lwd_token_rank import LwdTokenRankEncoder
+from vllm_ascend.worker.lwd_debug.lwd_perf_trace import lwd_perf_trace
 from vllm_ascend.worker.lwd_hash.lwd_hash_routing import (
     LwdHashRoutingState,
     hash_layer_count,
@@ -480,7 +481,10 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             # Other model paths keep the parent's preprocessing, which may
             # still consume the CPU mask (for example encoder-decoder models).
             count = scheduler_output.total_num_scheduled_tokens
+            mask_started = time.perf_counter()
             self.is_token_ids.np[:count] = self.is_token_ids.gpu[:count].cpu().numpy()
+            # [azy] no-op unless VLLM_LWD_PERF_TRACE=1.
+            lwd_perf_trace().note_block("mask_cpu", time.perf_counter() - mask_started)
         return super()._preprocess(scheduler_output, num_input_tokens, intermediate_tensors)
 
     # ------------------------------------------------------------------ #
@@ -1343,6 +1347,8 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     [r for i, r in enumerate(batch_req_ids) if group_valid[i]],
                 )
             )
+        # [azy] no-op unless VLLM_LWD_PERF_TRACE=1.
+        lwd_perf_trace().note_collect((time.monotonic() - _t0) * 1000.0, payloads)
         return payloads
 
     def _lwd_pack_plain_down_rows(

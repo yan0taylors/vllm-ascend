@@ -54,6 +54,7 @@ from vllm.v1.lwd_comm.data_comm.ucx_channel import (
 from vllm.v1.lwd_comm.data_comm.ucx_port import LwdUcxTransportPort, open_transport
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import LwdChannelType
+from vllm_ascend.worker.lwd_debug.lwd_perf_trace import lwd_perf_trace
 
 # Blocks per channel: absorbs the early frames and provides send backpressure.
 BLOCKS_PER_CHANNEL = 4
@@ -223,6 +224,8 @@ class LwdNpuUcxChannelIo:
                 self._sq.qsize(),
             )
         self._sq.put((seqno, tensor, aux_tensor, future))
+        # [azy] no-op unless VLLM_LWD_PERF_TRACE=1.
+        lwd_perf_trace().note_transfer_submit(self.tag, future)
 
     def submit_recv(
         self,
@@ -287,6 +290,7 @@ class LwdNpuUcxChannelIo:
             if task is None:
                 break
             seqno, tensor, aux_tensor, future = task
+            lwd_perf_trace().note_transfer_picked(self.tag, future)
             try:
                 self._do_send(seqno, tensor, aux_tensor, future)
             except Exception as exc:  # noqa: BLE001
@@ -306,7 +310,9 @@ class LwdNpuUcxChannelIo:
         # Library-pool staging block (pool depth = in-flight cap, i.e.
         # backpressure; blocks until one frees — the completion callback
         # releases it back; registration/rcache handled by the library).
+        acquire_started = time.monotonic()
         stg = self._ch.acquire_staging()
+        lwd_perf_trace().note_transfer(self.tag, "acquire", time.monotonic() - acquire_started)
         sent = False
         try:
             tag = seqno if seqno is not None else _NO_SEQNO_TAG
@@ -318,6 +324,7 @@ class LwdNpuUcxChannelIo:
                 if aux_bytes:
                     adst = torch.frombuffer(mv[payload_bytes:total], dtype=aux_tensor.dtype)
                     adst.copy_(aux_tensor.reshape(adst.shape))
+            lwd_perf_trace().note_transfer(self.tag, "d2h", time.monotonic() - t0)
             if self._tr_d2h:
                 self._tr_d2h = False
                 lwd_logger.info(
@@ -340,6 +347,7 @@ class LwdNpuUcxChannelIo:
 
     def _send_done(self, event: LwdHostDoneEvent, stg: Any, future: Any) -> Callable[[Any], None]:
         def cb(op) -> None:  # noqa: ANN001 - LwdUcxOp (lib IO thread)
+            lwd_perf_trace().note_transfer_done(self.tag, future)
             if self._tr_send_done:
                 self._tr_send_done = False
                 lwd_logger.info("[ucx-trace] %s SEND_DONE tag=%d size=%s err=%r", self.tag, op.tag, op.size, op.error)
