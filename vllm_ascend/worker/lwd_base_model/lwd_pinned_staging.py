@@ -10,10 +10,16 @@ cannot overwrite a buffer whose transfer is still queued.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 
 import numpy as np
 import torch
+
+from vllm_ascend.worker.lwd_debug.lwd_perf_trace import (
+    lwd_perf_trace,
+    lwd_perf_trace_enabled,
+)
 
 
 class LwdPinnedStaging:
@@ -34,11 +40,13 @@ class LwdPinnedStaging:
         min_capacity: int,
         depth: int = 4,
         device: str | torch.device | None = None,
+        name: str = "",
     ) -> None:
         self._dtype = dtype
         self._min_capacity = min_capacity
         self._depth = depth
         self._device = device
+        self._name = name
         self._pinned_slots: list[torch.Tensor] | None = None
         self._device_slots: list[torch.Tensor] | None = None
         self._slot_events: list[object | None] = []
@@ -87,7 +95,13 @@ class LwdPinnedStaging:
         self._ensure(n, min_depth)
         index = self._rotate()
         previous = self._slot_events[index]
-        if previous is not None:
+        if lwd_perf_trace_enabled() and previous is not None:
+            # [azy] A wait on an event the current step recorded means the
+            # ring wrapped within the step.
+            sync_started = time.perf_counter()
+            previous.synchronize()
+            lwd_perf_trace().note_ring_sync(self._name, index, time.perf_counter() - sync_started)
+        elif previous is not None:
             previous.synchronize()
         stage = self._pinned_slots[index]
         stage.numpy()[:n] = src
@@ -97,6 +111,8 @@ class LwdPinnedStaging:
         event = accelerator.Event()
         event.record()
         self._slot_events[index] = event
+        # [azy] no-op unless VLLM_LWD_PERF_TRACE=1.
+        lwd_perf_trace().note_ring_recorded(self._name, index)
         return device[:n]
 
     def next_pinned(self, n: int) -> torch.Tensor:

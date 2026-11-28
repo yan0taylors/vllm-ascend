@@ -3,4 +3,6 @@
 
 - ``lwd_layer_trace``: edge-cloud vs centralized per-layer checksum
   parity (env-gated, zero overhead when off)
+- ``lwd_perf_trace``: the ``[LWD][azy]`` performance trace of the decode
+  step (``VLLM_LWD_PERF_TRACE``, debug branches only)
 """
