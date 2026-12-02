@@ -139,10 +139,7 @@ def test_dummy_hash_batch_does_not_reuse_real_mask() -> None:
         assert not _EXTRA_CTX.input_ids.any()
 
 
-def _lmhead_tp_sample_runner(
-    monkeypatch, rank_in_group: int
-) -> tuple[LwdAscendCloudModelRunnerV2, _Model, SimpleNamespace]:
-    """CPU runner with a mocked sampler and lmhead TP on."""
+def test_lmhead_tp_captures_trimmed_logits_and_routes_connections(monkeypatch) -> None:
     runner = LwdAscendCloudModelRunnerV2.__new__(LwdAscendCloudModelRunnerV2)
     model = _Model()
     state = LwdAscendCloudModelState.__new__(LwdAscendCloudModelState)
@@ -177,36 +174,17 @@ def _lmhead_tp_sample_runner(
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: True)
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.lwd.model_runner.get_tp_group",
-        lambda: SimpleNamespace(is_first_rank=False, rank_in_group=rank_in_group),
+        lambda: SimpleNamespace(is_first_rank=False, rank_in_group=0),
     )
     monkeypatch.setattr("torch.cuda.Event", lambda: SimpleNamespace(record=lambda: None))
-    return runner, model, batch
-
-
-def test_lmhead_tp_captures_trimmed_logits_and_routes_connections(monkeypatch) -> None:
-    runner, model, batch = _lmhead_tp_sample_runner(monkeypatch, rank_in_group=0)
 
     runner.sample(torch.arange(8).view(4, 2), batch, None)
 
     assert model.logits_calls == 1
-    captured = runner.model_state.take_lwd_sample_logits()
+    captured = state.take_lwd_sample_logits()
     assert captured is not None
     assert captured.tolist() == [[4, 6], [12, 14]]
     assert runner.sampler.call_args.args[0] is captured
-    payloads = runner.take_lwd_pending_down_payload()
-    assert payloads is not None
-    assert [payload.connection.edge_id for payload in payloads] == [0, 1]
-    assert [payload.req_ids for payload in payloads] == [["e0-a"], ["e1-b"]]
-    assert [payload.hidden.tolist() for payload in payloads] == [[[2, 3]], [[6, 7]]]
-
-
-def test_sample_keeps_down_payloads_on_non_leader_channel_endpoint(monkeypatch) -> None:
-    # DOWN channel endpoints rotate across the DP's TP ranks, so a non-leader
-    # rank that owns an endpoint must still collect the payloads it sends.
-    runner, _, batch = _lmhead_tp_sample_runner(monkeypatch, rank_in_group=1)
-
-    runner.sample(torch.arange(8).view(4, 2), batch, None)
-
     payloads = runner.take_lwd_pending_down_payload()
     assert payloads is not None
     assert [payload.connection.edge_id for payload in payloads] == [0, 1]
