@@ -1849,6 +1849,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     _NON_USER_INPUT_KEYS = {
         # Parsed by vLLM and forwarded on VllmConfig, not Ascend platform options.
         "lwd_config",
+        # Consumed by vLLM's tokenizer-obfuscation bridge; not an Ascend field.
+        "tokenizer_obfuscation",
         # control-flow flag (singleton/cache refresh), not a configuration field
         "refresh",
         # Upstream-injected by EngineArgs for the generic GDN/KDA prefill
