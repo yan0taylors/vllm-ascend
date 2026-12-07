@@ -54,7 +54,7 @@ def _view() -> LwdCloudBatchView:
         idx_mapping_np=np.array([0]),
         num_scheduled_tokens=np.array([2], dtype=np.int32),
         num_computed_tokens_np=np.array([4], dtype=np.int32),
-        prefill_len_np=np.array([4], dtype=np.int32),
+        prompt_len_np=np.array([4], dtype=np.int32),
         query_start_loc_np=np.array([0, 2], dtype=np.int32),
     )
 
@@ -96,6 +96,20 @@ def test_real_hash_batch_preserves_ids_and_fixed_addresses() -> None:
             assert wrapper.compute_logits(torch.tensor([2])).item() == 4
 
     assert model.logits_calls == 2
+
+
+def test_resumed_hash_batch_stops_at_prompt_boundary() -> None:
+    assembler = _hash_assembler()
+    assembler.lwd_hash_state.add_chunk("r1", 4, 0, torch.arange(4, dtype=torch.int32).reshape(4, 1, 1))
+    view = _view()._replace(
+        num_computed_tokens_np=np.array([3], dtype=np.int32),
+        prompt_len_np=np.array([4], dtype=np.int32),
+    )
+
+    assembler._prepare_hash_batch(view, torch.tensor([7, 8], dtype=torch.int64))
+
+    assert assembler._lwd_hash_prompt_mask[:2].tolist() == [True, False]
+    assert assembler._lwd_hash_experts[:2, 0, 0].tolist() == [3, 0]
 
 
 def test_prompt_windows_populate_hash_ids_before_batch_assembly(monkeypatch) -> None:

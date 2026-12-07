@@ -1560,7 +1560,10 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
         last_sampled_tokens=MagicMock(),
         draft_tokens=MagicMock(),
         max_seq_len=np.array([8, 8, 0, 0], dtype=np.int32),
-        prompt_len=SimpleNamespace(gpu=torch.tensor([4, 4, 0, 0], dtype=torch.int32)),
+        prompt_len=SimpleNamespace(
+            gpu=torch.tensor([4, 4, 0, 0], dtype=torch.int32),
+            np=np.array([4, 4, 0, 0], dtype=np.int32),
+        ),
     )
     draft_tokens = {"r0": [9], "r1": [8, 7]} if draft else {}
     scheduler_output = SimpleNamespace(
@@ -1641,6 +1644,7 @@ def _run_prepare_inputs(
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
+        np.testing.assert_array_equal(make_batch.call_args.kwargs["prompt_len_np"], np.array([4, 4], dtype=np.int32))
         return prepared, batch
 
 

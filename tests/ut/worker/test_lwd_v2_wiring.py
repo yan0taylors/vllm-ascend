@@ -33,7 +33,7 @@ def test_non_endpoint_receives_payload_and_lookahead(monkeypatch) -> None:
         idx_mapping_np=np.array([3]),
         num_scheduled_tokens=np.array([2], dtype=np.int32),
         num_computed_tokens_np=np.array([0], dtype=np.int32),
-        prefill_len_np=np.array([4], dtype=np.int32),
+        prompt_len_np=np.array([4], dtype=np.int32),
         query_start_loc_np=np.array([0, 2], dtype=np.int32),
     )
     broadcasts = []
@@ -110,7 +110,7 @@ def test_mixed_connections_use_their_own_payload_and_lookahead_sources(monkeypat
         idx_mapping_np=np.array([0, 1]),
         num_scheduled_tokens=np.array([2, 2], dtype=np.int32),
         num_computed_tokens_np=np.array([0, 0], dtype=np.int32),
-        prefill_len_np=np.array([4, 4], dtype=np.int32),
+        prompt_len_np=np.array([4, 4], dtype=np.int32),
         query_start_loc_np=np.array([0, 2, 4], dtype=np.int32),
     )
     broadcasts = []

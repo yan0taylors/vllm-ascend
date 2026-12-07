@@ -101,7 +101,7 @@ def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramIn
         idx_mapping_np=np.array([0]),
         num_scheduled_tokens=np.array([2], dtype=np.int32),
         num_computed_tokens_np=np.array([0], dtype=np.int32),
-        prefill_len_np=np.array([2], dtype=np.int32),
+        prompt_len_np=np.array([2], dtype=np.int32),
         query_start_loc_np=np.array([0, 2], dtype=np.int32),
     )
     assembler._inject_window_extras(LwdStagedWindow(device_payload, None, plan), view)

@@ -1069,6 +1069,7 @@ class NPUModelRunner(GPUModelRunner):
             dcp_local_seq_lens=dcp_local_seq_lens,
             num_computed_tokens_np=num_computed_tokens_np,
             prefill_len_np=batch_req_state.prefill_len_np,
+            prompt_len_np=self.req_states.prompt_len.np[idx_mapping_np],
             num_computed_prefill_tokens_np=batch_req_state.num_computed_prefill_tokens_np,
             is_prefilling_np=batch_req_state.is_prefilling_np,
             has_prefill=batch_req_state.has_prefill,

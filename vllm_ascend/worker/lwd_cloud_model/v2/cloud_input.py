@@ -189,7 +189,7 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             view.req_ids,
             view.num_scheduled_tokens,
             view.num_computed_tokens_np,
-            view.prefill_len_np,
+            view.prompt_len_np,
         )
         self._lwd_hash_experts.zero_()
         self._lwd_hash_experts[: batch.shape[0]].copy_(batch)
@@ -235,7 +235,7 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                 expert_ids = self._decode_expert_ids(staged.device_payload[tail_start:tail_end], window.rows)
                 self.lwd_hash_state.add_chunk(
                     window.req_id,
-                    int(view.prefill_len_np[window.req_index]),
+                    int(view.prompt_len_np[window.req_index]),
                     window.start,
                     expert_ids,
                 )
