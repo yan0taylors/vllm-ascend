@@ -19,9 +19,6 @@ class LwdAscendCloudModelWrapper(torch.nn.Module):
         super().__init__()
         self.original_model = original_model
         self.model_state = model_state
-        # [itl-azy] Step phases owned by the model state; stamped here around
-        # the model call, logged by the cloud worker at the end of the step.
-        self.lwd_itl = model_state.lwd_itl
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         assembler = self.model_state.lwd_input_assembler
@@ -29,11 +26,7 @@ class LwdAscendCloudModelWrapper(torch.nn.Module):
             num_tokens = self._num_tokens(kwargs)
             self.model_state.publish_lwd_hash_forward_context(_EXTRA_CTX, num_tokens)
             kwargs["input_ids"] = assembler._lwd_hash_placeholder_ids[:num_tokens]
-        started = self.lwd_itl.stamp()
-        try:
-            return self.original_model(*args, **kwargs)
-        finally:
-            self.lwd_itl.lap("forward", started)
+        return self.original_model(*args, **kwargs)
 
     @staticmethod
     def _num_tokens(kwargs: dict[str, Any]) -> int:
