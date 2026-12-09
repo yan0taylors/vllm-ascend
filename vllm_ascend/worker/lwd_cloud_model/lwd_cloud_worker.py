@@ -23,7 +23,12 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import (
+    LWD_PERF_DEBUG,
+    LWD_PERF_LOG_INTERVAL,
+    lwd_logger,
+    lwd_perf_log,
+)
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 # ops must initialize before the model_runner chain, otherwise device_op
@@ -65,6 +70,10 @@ _LWD_EARLY_RECV_LOOP_SLEEP_S = 0.002
 _LWD_EARLY_RECV_MAX_INFLIGHT = 2
 _LWD_HOST_STAGE_SLOTS = 2
 _LWD_SHUTDOWN_TIMEOUT_S = 5.0
+
+# #region debug-point A:cloud-step-counter
+_LWD_PERF_CLOUD_EXECUTE_STEP = 0
+# #endregion
 
 # The wire-layer peer-restart hook (registered at channel build time, when
 # no worker reference exists yet) reaches the endpoint worker through this
@@ -213,14 +222,59 @@ class LwdCloudWorker(LwdWorkerBase):
     # ------------------------------------------------------------------ #
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # #region debug-point A:cloud-execute-start
+        global _LWD_PERF_CLOUD_EXECUTE_STEP
+        perf_sample = False
+        if LWD_PERF_DEBUG and self.use_v2_model_runner:
+            _LWD_PERF_CLOUD_EXECUTE_STEP += 1
+            perf_sample = _LWD_PERF_CLOUD_EXECUTE_STEP % LWD_PERF_LOG_INTERVAL == 0
+        if perf_sample:
+            perf_start_ns = time.perf_counter_ns()
+        # #endregion
         self._lwd_up_post_recvs(scheduler_output)
+        # #region debug-point A:cloud-execute-up
+        if perf_sample:
+            perf_up_done_ns = time.perf_counter_ns()
+        # #endregion
 
         # finished_req_ids releases runner and host-stage request state.
         if scheduler_output.finished_req_ids:
             self._lwd_cloud_flush_finished(scheduler_output.finished_req_ids)
 
         lwd_get_data_plane().poll_completions()  # lazy keepalive reap
-        return super().execute_model(scheduler_output)
+        # #region debug-point A:cloud-execute-pre
+        if perf_sample:
+            perf_pre_done_ns = time.perf_counter_ns()
+        # #endregion
+        output = super().execute_model(scheduler_output)
+        # #region debug-point A:cloud-execute-report
+        if perf_sample:
+            perf_end_ns = time.perf_counter_ns()
+            lwd_batch = getattr(scheduler_output, "lwd_batch", None)
+            lwd_perf_log(
+                "A",
+                "vllm_ascend.worker.lwd_cloud_model.LwdCloudWorker.execute_model",
+                "cloud execute host timeline",
+                event="v2_cloud_execute",
+                deployment="lwd",
+                step=_LWD_PERF_CLOUD_EXECUTE_STEP,
+                rank=self.rank,
+                up_post_ms=(perf_up_done_ns - perf_start_ns) / 1e6,
+                finish_and_poll_ms=(perf_pre_done_ns - perf_up_done_ns) / 1e6,
+                native_execute_submit_ms=(perf_end_ns - perf_pre_done_ns) / 1e6,
+                total_ms=(perf_end_ns - perf_start_ns) / 1e6,
+                start_monotonic_ns=perf_start_ns,
+                req_count=len(scheduler_output.num_scheduled_tokens),
+                new_req_count=len(scheduler_output.scheduled_new_reqs),
+                cached_req_count=len(scheduler_output.scheduled_cached_reqs.req_ids),
+                tokens=scheduler_output.total_num_scheduled_tokens,
+                has_sync_kv_loads=scheduler_output.has_sync_kv_loads,
+                has_kv_metadata=scheduler_output.kv_connector_metadata is not None,
+                lwd_batch_type=str(getattr(lwd_batch, "batch_type", None)),
+                timing_semantics="host_submit_not_npu_kernel",
+            )
+        # #endregion
+        return output
 
     def _lwd_up_post_recvs(self, scheduler_output: SchedulerOutput) -> None:
         """Apply abort notices carried by normal or abort-only scheduler batches."""
@@ -939,7 +993,26 @@ class LwdCloudWorker(LwdWorkerBase):
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        # #region debug-point E:cloud-sample-start
+        perf_sample = (
+            LWD_PERF_DEBUG
+            and self.use_v2_model_runner
+            and bool(self._lwd_connections)
+            and max(
+                self._lwd_down_next_seqno.get(connection, 0)
+                for connection in self._lwd_connections
+            )
+            % LWD_PERF_LOG_INTERVAL
+            == 0
+        )
+        if perf_sample:
+            perf_start_ns = time.perf_counter_ns()
+        # #endregion
         output = super().sample_tokens(grammar_output)
+        # #region debug-point E:cloud-sample-native
+        if perf_sample:
+            perf_sample_done_ns = time.perf_counter_ns()
+        # #endregion
         # rank-replay DOWN: send the hidden packet (channel-async,
         # in-stream ordered). The executor output thread harvests each
         # connection's device meta behind its per-step ready event, keeping
@@ -957,7 +1030,12 @@ class LwdCloudWorker(LwdWorkerBase):
                 ready_event = payload.ready_event
                 req_ids = payload.req_ids
                 seqno = self._lwd_next_down_seqno(connection)
-                if connection in self._lwd_early_recv_connections:
+                # #region debug-point B:cloud-down-submit-start
+                if perf_sample:
+                    perf_send_start_ns = time.perf_counter_ns()
+                # #endregion
+                send_submitted = connection in self._lwd_early_recv_connections
+                if send_submitted:
                     lwd_get_data_plane().submit_send(
                         LwdTransferRequest(
                             channel=LwdChannelType.DOWN,
@@ -970,6 +1048,40 @@ class LwdCloudWorker(LwdWorkerBase):
                             seqno=seqno,
                         )
                     )
+                # #region debug-point B:cloud-down-submit-report
+                if perf_sample and seqno % LWD_PERF_LOG_INTERVAL == 0:
+                    perf_send_done_ns = time.perf_counter_ns()
+                    lwd_perf_log(
+                        "B",
+                        (
+                            "vllm_ascend.worker.lwd_cloud_model."
+                            "LwdCloudWorker.sample_tokens"
+                        ),
+                        "cloud sample and DOWN submit host timeline",
+                        event="v2_down_submit",
+                        deployment="lwd",
+                        connection=connection,
+                        seqno=seqno,
+                        rank=self.rank,
+                        is_driver=is_driver,
+                        send_submitted=send_submitted,
+                        sample_and_down_build_ms=(
+                            perf_sample_done_ns - perf_start_ns
+                        )
+                        / 1e6,
+                        down_submit_ms=(perf_send_done_ns - perf_send_start_ns) / 1e6,
+                        total_until_submit_ms=(perf_send_done_ns - perf_start_ns) / 1e6,
+                        start_monotonic_ns=perf_start_ns,
+                        payload_count=len(payloads),
+                        req_ids=list(req_ids),
+                        rows=hidden.shape[0],
+                        hidden_numel=hidden.numel(),
+                        hidden_contiguous=hidden.is_contiguous(),
+                        meta_numel=meta_dev.numel(),
+                        async_output=isinstance(output, AsyncModelRunnerOutput),
+                        timing_semantics="host_submit_not_hccl_kernel",
+                    )
+                # #endregion
                 if not is_driver:
                     # Every rank advances the same seqno, but only TP0 returns
                     # C2E metadata through the executor's single output rank.
@@ -981,6 +1093,8 @@ class LwdCloudWorker(LwdWorkerBase):
                 ready_events[connection] = ready_event
             if is_driver and output is not None:
                 target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
+                if LWD_PERF_DEBUG and self.use_v2_model_runner:
+                    target._lwd_perf_runner_v2 = True
                 target.lwd_down_carriers = carriers
                 # The events belong to this output generation and must be
                 # consumed before the output crosses the process boundary.

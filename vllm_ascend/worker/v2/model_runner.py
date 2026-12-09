@@ -18,6 +18,7 @@
 #
 
 import inspect
+import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -25,14 +26,20 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from vllm.compilation import breakable_cudagraph
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import logger
+from vllm.lwd_logger import (
+    LWD_PERF_DEBUG,
+    LWD_PERF_LOG_INTERVAL,
+    lwd_perf_log,
+)
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
@@ -137,6 +144,12 @@ from vllm_ascend.worker.v2.utils import (
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
+
+# #region debug-point A:v2-step-counters
+_LWD_PERF_EXECUTE_STEP = 0
+_LWD_PERF_SAMPLE_STEP = 0
+_LWD_PERF_SEQ_LEN_STEP = 0
+# #endregion
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -672,6 +685,15 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
+        # #region debug-point A:v2-execute-start
+        global _LWD_PERF_EXECUTE_STEP
+        perf_sample = False
+        if LWD_PERF_DEBUG and not dummy_run and not is_profile:
+            _LWD_PERF_EXECUTE_STEP += 1
+            perf_sample = _LWD_PERF_EXECUTE_STEP % LWD_PERF_LOG_INTERVAL == 0
+        if perf_sample:
+            perf_start_ns = time.perf_counter_ns()
+        # #endregion
         self._cpp_execution_time_ms = None
         profiling_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
@@ -699,6 +721,10 @@ class NPUModelRunner(GPUModelRunner):
         )
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
+        # #region debug-point A:v2-execute-native-start
+        if perf_sample:
+            perf_native_start_ns = time.perf_counter_ns()
+        # #endregion
         with dp_coordination_context:
             try:
                 output = super().execute_model(
@@ -716,6 +742,10 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
+        # #region debug-point A:v2-execute-native-done
+        if perf_sample:
+            perf_native_done_ns = time.perf_counter_ns()
+        # #endregion
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
@@ -762,6 +792,78 @@ class NPUModelRunner(GPUModelRunner):
             self.execute_model_state = state._replace(
                 input_batch=replace(state.input_batch, num_reqs=len(scheduler_output.num_scheduled_tokens))
             )
+        # #region debug-point A:v2-execute-report
+        if perf_sample:
+            perf_end_ns = time.perf_counter_ns()
+            is_lwd = self.vllm_config.lwd_config is not None
+            lwd_perf_log(
+                "A",
+                "vllm_ascend.worker.v2.NPUModelRunner.execute_model",
+                "V2 execute model comparison",
+                event="v2_execute_model",
+                deployment="lwd" if is_lwd else "centralized",
+                runner_class=type(self).__name__,
+                rank=dist.get_rank() if dist.is_initialized() else -1,
+                step=_LWD_PERF_EXECUTE_STEP,
+                pre_execute_ms=(perf_native_start_ns - perf_start_ns) / 1e6,
+                native_execute_submit_ms=(
+                    perf_native_done_ns - perf_native_start_ns
+                )
+                / 1e6,
+                post_execute_ms=(perf_end_ns - perf_native_done_ns) / 1e6,
+                total_ms=(perf_end_ns - perf_start_ns) / 1e6,
+                start_monotonic_ns=perf_start_ns,
+                req_count=len(scheduler_output.num_scheduled_tokens),
+                new_req_count=len(scheduler_output.scheduled_new_reqs),
+                cached_req_count=len(scheduler_output.scheduled_cached_reqs.req_ids),
+                tokens=scheduler_output.total_num_scheduled_tokens,
+                has_sync_kv_loads=scheduler_output.has_sync_kv_loads,
+                dummy_run=dummy_run,
+                is_profile=is_profile,
+                output_type=type(output).__name__,
+                timing_semantics="host_submit_not_npu_kernel",
+            )
+        # #endregion
+        return output
+
+    def sample_tokens(self, grammar_output: GrammarOutput | None) -> Any:
+        # #region debug-point E:v2-sample-start
+        global _LWD_PERF_SAMPLE_STEP
+        perf_sample = False
+        if LWD_PERF_DEBUG and self.execute_model_state is not None:
+            _LWD_PERF_SAMPLE_STEP += 1
+            perf_sample = _LWD_PERF_SAMPLE_STEP % LWD_PERF_LOG_INTERVAL == 0
+        if perf_sample:
+            perf_start_ns = time.perf_counter_ns()
+            state = self.execute_model_state
+            req_ids = list(state.input_batch.req_ids) if state is not None else []
+            input_tokens = state.input_batch.num_tokens if state is not None else 0
+        # #endregion
+        output = super().sample_tokens(grammar_output)
+        # #region debug-point E:v2-sample-report
+        if perf_sample:
+            perf_end_ns = time.perf_counter_ns()
+            is_lwd = self.vllm_config.lwd_config is not None
+            lwd_perf_log(
+                "E",
+                "vllm_ascend.worker.v2.NPUModelRunner.sample_tokens",
+                "V2 sample tokens comparison",
+                event="v2_sample_tokens",
+                deployment="lwd" if is_lwd else "centralized",
+                runner_class=type(self).__name__,
+                rank=dist.get_rank() if dist.is_initialized() else -1,
+                step=_LWD_PERF_SAMPLE_STEP,
+                total_ms=(perf_end_ns - perf_start_ns) / 1e6,
+                start_monotonic_ns=perf_start_ns,
+                req_ids=req_ids,
+                req_count=len(req_ids),
+                input_tokens=input_tokens,
+                output_type=type(output).__name__,
+                timing_semantics=(
+                    "host_total; lwd includes down collection before submit"
+                ),
+            )
+        # #endregion
         return output
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
@@ -1392,13 +1494,51 @@ class NPUModelRunner(GPUModelRunner):
         scheduler_output: SchedulerOutput,
         req_ids: list[str],
     ):
+        # #region debug-point D:seq-lens-start
+        global _LWD_PERF_SEQ_LEN_STEP
+        perf_sample = False
+        if LWD_PERF_DEBUG:
+            _LWD_PERF_SEQ_LEN_STEP += 1
+            perf_sample = _LWD_PERF_SEQ_LEN_STEP % LWD_PERF_LOG_INTERVAL == 0
+        # #endregion
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
+            # #region debug-point D:seq-lens-sync-start
+            if perf_sample:
+                perf_sync_start_ns = time.perf_counter_ns()
+            # #endregion
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self.num_computed_tokens_event.synchronize()
+            # #region debug-point D:seq-lens-sync-report
+            if perf_sample:
+                perf_sync_done_ns = time.perf_counter_ns()
+                lwd_perf_log(
+                    "D",
+                    "vllm_ascend.worker.v2.NPUModelRunner._update_seq_lens_cpu",
+                    "existing speculative D2H event wait",
+                    event="v2_seq_lens_wait",
+                    deployment=(
+                        "lwd"
+                        if self.vllm_config.lwd_config is not None
+                        else "centralized"
+                    ),
+                    step=_LWD_PERF_SEQ_LEN_STEP,
+                    device=str(self.device),
+                    req_count=len(req_ids),
+                    cached_req_count=len(
+                        scheduler_output.scheduled_cached_reqs.req_ids
+                    ),
+                    tokens=scheduler_output.total_num_scheduled_tokens,
+                    speculator_active=self.speculator is not None,
+                    sync_spec_pp_cpu_counts=self.sync_spec_pp_cpu_counts,
+                    event_wait_ms=(perf_sync_done_ns - perf_sync_start_ns) / 1e6,
+                    start_monotonic_ns=perf_sync_start_ns,
+                    timing_semantics="existing_event_sync_no_new_npu_sync",
+                )
+            # #endregion
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]

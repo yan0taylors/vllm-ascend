@@ -87,6 +87,22 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # #region debug-point A:perf-config
+    # Shared LWD performance-event controls, consumed once by vllm.lwd_logger.
+    # Default: disabled; valid values are 0/1. Not sensitive.
+    "VLLM_ASCEND_LWD_PERF_DEBUG": lambda: os.getenv(
+        "VLLM_ASCEND_LWD_PERF_DEBUG", "0"
+    )
+    == "1",
+    # Default: 100; positive integer sample interval. Not sensitive.
+    "VLLM_ASCEND_LWD_PERF_LOG_INTERVAL": lambda: max(
+        1, int(os.getenv("VLLM_ASCEND_LWD_PERF_LOG_INTERVAL", "100"))
+    ),
+    # Default: pre-fix; free-form comparison label. Not sensitive.
+    "VLLM_ASCEND_LWD_PERF_RUN_ID": lambda: os.getenv(
+        "VLLM_ASCEND_LWD_PERF_RUN_ID", "pre-fix"
+    ),
+    # #endregion
 }
 
 # end-env-vars-definition
