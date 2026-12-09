@@ -160,6 +160,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             async_op=True,
         ).wait()
         next_prompt_embeds.index_copy_(0, index_tensor, lookahead)
+        # Non-source ranks skip the local staging copy, so this is where their
+        # written rows are recorded for the next step's stale-row cleanup.
+        self._lookahead_rows.update(indices)
 
     def _elements_per_row(self) -> int:
         return self.up_payload_layout.bytes_per_token
@@ -170,12 +173,26 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         inputs_embeds: torch.Tensor,
         next_prompt_embeds: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        plan: list[LwdPromptWindow] | None = None,
     ) -> None:
-        super().stage_prompt_window(view, inputs_embeds, next_prompt_embeds, input_ids)
+        if plan is None:
+            plan = self.prompt_plan(view)
+        super().stage_prompt_window(
+            view,
+            inputs_embeds,
+            next_prompt_embeds,
+            input_ids,
+            plan=plan,
+        )
         # Populate request expert IDs from the received windows before reading them.
-        self._prepare_hash_batch(view, input_ids)
+        self._prepare_hash_batch(view, input_ids, plan)
 
-    def _prepare_hash_batch(self, view: LwdCloudBatchView, input_ids: torch.Tensor | None) -> None:
+    def _prepare_hash_batch(
+        self,
+        view: LwdCloudBatchView,
+        input_ids: torch.Tensor | None,
+        plan: list[LwdPromptWindow] | None = None,
+    ) -> None:
         if self.lwd_hash_state is None:
             return
         self._lwd_hash_step_tokens = int(view.num_scheduled_tokens.sum())
@@ -183,7 +200,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         self._lwd_hash_token_ids.zero_()
         if input_ids is not None:
             self._lwd_hash_token_ids[: input_ids.shape[0]].copy_(input_ids)
-        if not self._prompt_plan(view):
+        if plan is None:
+            plan = self.prompt_plan(view)
+        if not plan:
             return
         batch, mask = self.lwd_hash_state.build_batch(
             view.req_ids,
