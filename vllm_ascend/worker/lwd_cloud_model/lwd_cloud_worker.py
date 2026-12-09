@@ -212,11 +212,26 @@ class LwdCloudWorker(LwdWorkerBase):
     # Engine step wiring                                                  #
     # ------------------------------------------------------------------ #
 
+    def _lwd_itl_phases(self) -> Any:
+        """[itl-azy] Worker-side step phases of the MRV2 runner, or None for V1.
+
+        The runner, its model state and the model wrapper share one object, so
+        the phases recorded here cover the whole host side of a step.
+        """
+        phases = getattr(self, "_lwd_phases", None)
+        if phases is None:
+            state = getattr(self.model_runner, "model_state", None)
+            phases = getattr(state, "lwd_itl", None)
+            self._lwd_phases = phases
+        return phases
+
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        # [itl-azy] Host time of one step's input preparation + launch; the
-        # engine waits for the output separately, so this separates the host
-        # part of a step from the NPU part.
-        started = time.monotonic()
+        # [itl-azy] Start the worker-side step line; it ends when sample_tokens
+        # returns, which is when the whole host side of this step is done.
+        phases = self._lwd_itl_phases()
+        started = phases.stamp() if phases is not None else 0.0
+        if phases is not None:
+            phases.begin()
         self._lwd_up_post_recvs(scheduler_output)
 
         # finished_req_ids releases runner and host-stage request state.
@@ -225,12 +240,21 @@ class LwdCloudWorker(LwdWorkerBase):
 
         lwd_get_data_plane().poll_completions()  # lazy keepalive reap
         output = super().execute_model(scheduler_output)
-        lwd_logger.info(
-            "[itl-azy] owner=cloud-worker op=execute_model host=%.3f reqs=%d toks=%d",
-            (time.monotonic() - started) * 1000.0,
-            len(scheduler_output.num_scheduled_tokens),
-            scheduler_output.total_num_scheduled_tokens,
-        )
+        if phases is not None:
+            phases.lap("worker", started)
+            phases.note("reqs", len(scheduler_output.num_scheduled_tokens))
+            phases.note("toks", scheduler_output.total_num_scheduled_tokens)
+        return output
+
+    def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        phases = self._lwd_itl_phases()
+        if phases is None:
+            return super().sample_tokens(grammar_output)
+        started = phases.stamp()
+        output = super().sample_tokens(grammar_output)
+        phases.lap("sample_tokens", started)
+        # One line per step: the host work of this step, split by phase.
+        phases.emit("cloud-worker")
         return output
 
     def _lwd_up_post_recvs(self, scheduler_output: SchedulerOutput) -> None:
