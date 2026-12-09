@@ -213,6 +213,10 @@ class LwdCloudWorker(LwdWorkerBase):
     # ------------------------------------------------------------------ #
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # [itl-azy] Host time of one step's input preparation + launch; the
+        # engine waits for the output separately, so this separates the host
+        # part of a step from the NPU part.
+        started = time.monotonic()
         self._lwd_up_post_recvs(scheduler_output)
 
         # finished_req_ids releases runner and host-stage request state.
@@ -220,7 +224,14 @@ class LwdCloudWorker(LwdWorkerBase):
             self._lwd_cloud_flush_finished(scheduler_output.finished_req_ids)
 
         lwd_get_data_plane().poll_completions()  # lazy keepalive reap
-        return super().execute_model(scheduler_output)
+        output = super().execute_model(scheduler_output)
+        lwd_logger.info(
+            "[itl-azy] owner=cloud-worker op=execute_model host=%.3f reqs=%d toks=%d",
+            (time.monotonic() - started) * 1000.0,
+            len(scheduler_output.num_scheduled_tokens),
+            scheduler_output.total_num_scheduled_tokens,
+        )
+        return output
 
     def _lwd_up_post_recvs(self, scheduler_output: SchedulerOutput) -> None:
         """Apply abort notices carried by normal or abort-only scheduler batches."""
