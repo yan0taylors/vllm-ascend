@@ -27,6 +27,7 @@ from vllm_ascend.worker.lwd_cloud_model.v2.model_wrapper import (
     LwdAscendCloudModelWrapper,
 )
 from vllm_ascend.worker.lwd_hash.lwd_hash_routing import LwdHashRoutingState
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 
 def _hash_assembler() -> LwdAscendCloudInputAssembler:
@@ -39,7 +40,10 @@ def _hash_assembler() -> LwdAscendCloudInputAssembler:
     )
     assembler.lwd_hash_state = LwdHashRoutingState(1, 1, 8)
     assembler.num_hash_layers = 1
+    assembler.lwd_engram_inputs = None
     assembler.num_experts_per_tok = 1
+    # One int32 expert id per row: 4 bf16 tail elements next to the embeds.
+    assembler.up_payload_layout = LwdUpPayloadLayout(hidden_size=2, num_hash_layers=1, hash_top_k=1)
     assembler._lwd_hash_experts = torch.zeros((4, 1, 1), dtype=torch.int32)
     assembler._lwd_hash_prompt_mask = torch.zeros(4, dtype=torch.bool)
     assembler._lwd_hash_token_ids = torch.zeros(4, dtype=torch.int64)
@@ -204,3 +208,31 @@ def test_lmhead_tp_captures_trimmed_logits_and_routes_connections(monkeypatch) -
     assert [payload.connection.edge_id for payload in payloads] == [0, 1]
     assert [payload.req_ids for payload in payloads] == [["e0-a"], ["e1-b"]]
     assert [payload.hidden.tolist() for payload in payloads] == [[[2, 3]], [[6, 7]]]
+
+
+def test_disabled_embed_inject_stages_only_the_hash_tail(monkeypatch) -> None:
+    """开关关闭:payload 只剩 hash expert id 段,embedding 不再注入。"""
+    monkeypatch.setenv("VLLM_ASCEND_LWD_DISABLE_EMBED_INJECT", "1")
+    assembler = _hash_assembler()
+    assert not assembler.injects_prompt_embeddings
+    assembler._lwd_image_spans = {}
+    assembler._lwd_prompt_lens = {}
+    # Only the hash expert id tail travels: 4 bf16 elements per row.
+    assert assembler._elements_per_row() == 4
+    embeds = torch.zeros((4, 2), dtype=torch.bfloat16)
+    lookahead = torch.zeros((1, 2), dtype=torch.bfloat16)
+    monkeypatch.setattr("torch.cuda.Event", lambda: SimpleNamespace(record=lambda: None))
+
+    def harvest(plan, next_prompt_embeds, view, connection):
+        ids = torch.tensor([[[3 + plan[0].start]], [[4 + plan[0].start]]], dtype=torch.int32)
+        return LwdStagedWindow(ids.contiguous().view(torch.uint8).flatten().to(torch.bfloat16), 0, plan)
+
+    monkeypatch.setattr(assembler, "_harvest_window", harvest)
+
+    prompt_view = _view()._replace(num_computed_tokens_np=np.array([0], dtype=np.int32))
+    assembler.stage_prompt_window(prompt_view, embeds, lookahead, torch.tensor([0, 0]))
+
+    assert assembler._lwd_hash_experts[:2, 0, 0].tolist() == [3, 4]
+    assert assembler._lwd_hash_prompt_mask.tolist() == [True, True, False, False]
+    # The local embeddings are not overwritten by the UP payload.
+    assert not embeds.any()

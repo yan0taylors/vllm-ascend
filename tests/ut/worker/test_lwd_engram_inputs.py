@@ -114,6 +114,78 @@ def test_v2_up_engram_segments_stage_and_inject() -> None:
     _stage_v2_engram_prompt()
 
 
+def test_v2_up_engram_tail_uses_token_ids_when_embed_inject_disabled(
+    monkeypatch,
+) -> None:
+    """开关关闭:只搬运 Engram tail 段,tail 的 token id 直接取 batch input_ids。"""
+    monkeypatch.setenv("VLLM_ASCEND_LWD_DISABLE_EMBED_INJECT", "1")
+    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    hashes = torch.tensor([[[101, 102]], [[103, 104]]], dtype=torch.int32)
+    layout = LwdUpPayloadLayout(hidden_size=2, num_engram_layers=1, num_engram_cols=2)
+    dims = LwdEngramDims(
+        num_layers=1,
+        num_hash_cols=2,
+        max_ngram_size=3,
+        image_token_id=10,
+        image_pad_token_id=11,
+    )
+    engram = LwdEngramInputs(
+        dims,
+        torch.device("cpu"),
+        LwdEmbedLookup(weight, vocab_start=0, vocab_size=2),
+        max_num_tokens=2,
+        max_num_reqs=1,
+        num_spec_tokens=0,
+    )
+    assembler = LwdAscendCloudInputAssembler.__new__(LwdAscendCloudInputAssembler)
+    super(LwdAscendCloudInputAssembler, assembler).__init__(
+        device=torch.device("cpu"),
+        hidden_size=2,
+        max_num_tokens=2,
+        enable_lookahead=False,
+    )
+    assert not assembler.injects_prompt_embeddings
+    assembler.up_payload_layout = layout
+    # 2 int32 per row carried as 8 bf16 elements: the embeds segment is gone.
+    assert assembler._elements_per_row() == 8
+    assembler.lwd_hash_state = None
+    assembler._lwd_image_spans = {}
+    assembler._lwd_prompt_lens = {}
+    assembler.bind_engram_inputs(engram)
+    assembler.add_engram_request("req", prompt_len=2, spans=[])
+    packed = layout.pack(weight, engram_hashes=hashes)
+    request = LwdReqEmbed(
+        req_id="req",
+        host=packed,
+        numel=4,
+        prompt_rows=2,
+        hidden_size=2,
+        tail_off=4,
+        tail_sizes=(0, 8),
+    )
+    assembler.prompt_stage = SimpleNamespace(take_req=lambda req_id: request)
+    plan = [LwdPromptWindow("req", 0, 0, 2)]
+    device_payload = torch.empty(16, dtype=torch.bfloat16)
+
+    assembler._stage_window_extras(plan, device_payload, 0)
+
+    # Only the tail segment of the host request reached the device payload.
+    torch.testing.assert_close(device_payload, packed[4:20])
+    view = LwdCloudBatchView(
+        req_ids=["req"],
+        idx_mapping_np=np.array([0]),
+        num_scheduled_tokens=np.array([2], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        prompt_len_np=np.array([2], dtype=np.int32),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+    )
+    assembler._inject_window_extras(LwdStagedWindow(device_payload, None, plan), view, torch.tensor([7, 9]))
+
+    # Tail positions are prompt 1 and 0: their ids come from the batch token ids.
+    assert engram._records["req"].tail_cells.tolist() == [9, 7]
+    torch.testing.assert_close(engram._hashes[:2], hashes)
+
+
 def test_v2_engram_rebuilds_prefill_decode_and_full_inputs(monkeypatch) -> None:
     _, engram = _stage_v2_engram_prompt()
     state = LwdAscendCloudEngramModelState.__new__(LwdAscendCloudEngramModelState)

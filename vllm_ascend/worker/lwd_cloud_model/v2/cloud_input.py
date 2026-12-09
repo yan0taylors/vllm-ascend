@@ -162,7 +162,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         next_prompt_embeds.index_copy_(0, index_tensor, lookahead)
 
     def _elements_per_row(self) -> int:
-        return self.up_payload_layout.bytes_per_token
+        # Without the embedding segment (DISABLE_EMBED_INJECT) only the
+        # per-token tails travel, so the staged payload shrinks accordingly.
+        return self._embed_elements_per_row() + sum(self.up_payload_layout.tail_sizes_per_token)
 
     def stage_prompt_window(
         self,
@@ -220,12 +222,13 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         self,
         staged: LwdStagedWindow,
         view: LwdCloudBatchView,
+        input_ids: torch.Tensor | None = None,
     ) -> None:
         layout = self.up_payload_layout
         if layout.num_engram_layers and self.lwd_engram_inputs is None:
             raise RuntimeError("[LWD] MRV2 received Engram hashes without the Engram state")
         total_rows = sum(window.rows for window in staged.plan)
-        hash_offset = total_rows * self.hidden_size
+        hash_offset = total_rows * self._embed_elements_per_row()
         engram_offset = hash_offset + total_rows * layout.hash_bytes_per_token
         row = 0
         for window in staged.plan:
@@ -243,17 +246,27 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                 tail_start = engram_offset + row * layout.engram_bytes_per_token
                 tail_end = tail_start + window.rows * layout.engram_bytes_per_token
                 hashes = self._decode_engram_hashes(staged.device_payload[tail_start:tail_end], window.rows)
-                embed_start = row * self.hidden_size
-                embed_end = embed_start + window.rows * self.hidden_size
-                embeds = staged.device_payload[embed_start:embed_end].view(window.rows, self.hidden_size)
+                output = int(view.query_start_loc_np[window.req_index])
+                if self.injects_prompt_embeddings:
+                    embed_start = row * self.hidden_size
+                    embed_end = embed_start + window.rows * self.hidden_size
+                    embeds = staged.device_payload[embed_start:embed_end].view(window.rows, self.hidden_size)
+                    token_ids = None
+                else:
+                    # The cloud embeds the prompt itself: the tail token ids
+                    # come straight from the batch, no embedding lookup.
+                    if input_ids is None:
+                        raise RuntimeError("[LWD] Engram prompt tail needs the batch token ids")
+                    embeds = None
+                    token_ids = input_ids[output : output + window.rows]
                 self.lwd_engram_inputs.add_prompt_chunk(
                     window.req_id,
                     window.start,
                     self._lwd_prompt_lens[window.req_id],
                     self._lwd_image_spans.get(window.req_id, []),
                     embeds,
+                    token_ids,
                 )
-                output = int(view.query_start_loc_np[window.req_index])
                 self.lwd_engram_inputs.write_prompt_hashes(window.req_index, output, hashes)
             row += window.rows
 

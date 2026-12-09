@@ -209,7 +209,8 @@ class LwdEngramInputs:
         start: int,
         prompt_len: int,
         spans: list[int],
-        embeds: torch.Tensor,
+        embeds: torch.Tensor | None,
+        token_ids: torch.Tensor | None = None,
     ) -> None:
         """Create the record on the first received chunk and fill the prompt tail.
 
@@ -224,7 +225,11 @@ class LwdEngramInputs:
             start: Prompt offset of the chunk.
             prompt_len: Prompt tokens of the request.
             spans: Flattened image placeholder spans of the request.
-            embeds: ``[chunk tokens, hidden]`` UP embeddings of this chunk.
+            embeds: ``[chunk tokens, hidden]`` UP embeddings of this chunk, or
+                None when ``token_ids`` carries the chunk's prompt ids instead
+                (the cloud embeds the prompt itself).
+            token_ids: ``[chunk tokens]`` prompt token ids of this chunk, read
+                instead of looking the tail ids up from ``embeds``.
 
         Raises:
             ValueError: The spans are malformed or fall outside the prompt.
@@ -233,7 +238,7 @@ class LwdEngramInputs:
         if record is None:
             record = self._new_record(req_id, prompt_len, spans)
             self._records[req_id] = record
-        self._fill_tail(req_id, record, start, prompt_len, embeds)
+        self._fill_tail(req_id, record, start, prompt_len, embeds, token_ids)
 
     def _new_record(self, req_id: str, prompt_len: int, spans: list[int]) -> _LwdEngramRecord:
         """A record with its image spans and an empty tail.
@@ -259,9 +264,10 @@ class LwdEngramInputs:
         record: _LwdEngramRecord,
         start: int,
         prompt_len: int,
-        embeds: torch.Tensor,
+        embeds: torch.Tensor | None,
+        token_ids: torch.Tensor | None,
     ) -> None:
-        """Look up the tail ids this chunk carries the embeddings of.
+        """Fill the tail ids this chunk holds, from embeddings or token ids.
 
         A chunk boundary can fall inside the tail, so each chunk fills the tail
         positions it holds and the record completes over as many chunks as the
@@ -271,11 +277,17 @@ class LwdEngramInputs:
         window cell, so one bad Engram lookup does not take down the service.
         """
         positions = prompt_len - 1 - np.arange(self.dims.lookback_depth)
-        mine = ~record.tail_filled & (positions >= start) & (positions < start + embeds.shape[0])
+        chunk_rows = embeds.shape[0] if embeds is not None else token_ids.shape[0]
+        mine = ~record.tail_filled & (positions >= start) & (positions < start + chunk_rows)
         if not mine.any():
             return
-        rows = torch.from_numpy(positions[mine] - start).to(embeds.device)
-        ids = self._embed_lookup.lookup(embeds[rows])
+        if embeds is not None:
+            rows = torch.from_numpy(positions[mine] - start).to(embeds.device)
+            ids = self._embed_lookup.lookup(embeds[rows])
+        else:
+            assert token_ids is not None
+            rows = torch.from_numpy(positions[mine] - start).to(token_ids.device)
+            ids = token_ids[rows].tolist()
         if any(id_ == LWD_NO_EMBED_ROW for id_ in ids):
             missing_positions = positions[mine][np.asarray(ids) == LWD_NO_EMBED_ROW].tolist()
             lwd_logger.error(
@@ -291,7 +303,7 @@ class LwdEngramInputs:
                 start,
                 prompt_len,
                 rows.tolist(),
-                tuple(embeds.shape),
+                tuple(embeds.shape) if embeds is not None else None,
             )
         record.tail_cells[mine] = ids
         record.tail_filled[mine] = True
