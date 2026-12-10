@@ -130,6 +130,13 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             device_payload = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
             window_index = None
         self._embed_trace.lap("h2d", started)
+        # [inj-azy] Isolate the H2D completion from the broadcast that follows.
+        # The source rank's host-to-device copy is device work the host does not
+        # wait on, so sync it here before the collective.
+        if self._inj_trace.enabled and self.device.type != "cpu":
+            started = time.monotonic()
+            torch.accelerator.synchronize()
+            self._inj_trace.lap("h2d_sync", started)
         if tp.world_size > 1:
             started = time.monotonic()
             dist.broadcast(
