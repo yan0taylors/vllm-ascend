@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+import time
 from typing import Any
 
 import torch
@@ -114,6 +115,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
 
         tp = get_tp_group()
         source_rank = self._up_source_rank(connection, tp.ranks)
+        # [embed-azy] The H2D copy and the TP broadcast are the two blocking
+        # parts of harvesting one window; time them apart.
+        started = time.monotonic()
         if source_rank == self._local_rank:
             device_payload, window_index, _ = super()._harvest_window(
                 plan,
@@ -125,13 +129,16 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             numel = sum(window.rows for window in plan) * self._elements_per_row()
             device_payload = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
             window_index = None
+        self._embed_trace.lap("h2d", started)
         if tp.world_size > 1:
+            started = time.monotonic()
             dist.broadcast(
                 device_payload,
                 src=source_rank,
                 group=tp.device_group,
                 async_op=True,
             ).wait()
+            self._embed_trace.lap("broadcast", started)
         return LwdStagedWindow(device_payload, window_index, plan)
 
     def _broadcast_lookahead(
@@ -185,7 +192,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             plan=plan,
         )
         # Populate request expert IDs from the received windows before reading them.
+        started = time.monotonic()
         self._prepare_hash_batch(view, input_ids, plan)
+        self._embed_trace.lap("hash", started)
 
     def _prepare_hash_batch(
         self,
