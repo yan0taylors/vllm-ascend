@@ -177,6 +177,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
     ) -> None:
         if plan is None:
             plan = self.prompt_plan(view)
+        # Clear the step hash buffers before the inject writes the prompt rows
+        # into them, so no row from the previous step reaches forward.
+        self._begin_hash_batch(view, input_ids)
         super().stage_prompt_window(
             view,
             inputs_embeds,
@@ -184,35 +187,20 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             input_ids,
             plan=plan,
         )
-        # Populate request expert IDs from the received windows before reading them.
-        self._prepare_hash_batch(view, input_ids, plan)
 
-    def _prepare_hash_batch(
+    def _begin_hash_batch(
         self,
         view: LwdCloudBatchView,
         input_ids: torch.Tensor | None,
-        plan: list[LwdPromptWindow] | None = None,
     ) -> None:
         if self.lwd_hash_state is None:
             return
         self._lwd_hash_step_tokens = int(view.num_scheduled_tokens.sum())
         self._lwd_hash_prompt_mask.zero_()
         self._lwd_hash_token_ids.zero_()
+        self._lwd_hash_experts.zero_()
         if input_ids is not None:
             self._lwd_hash_token_ids[: input_ids.shape[0]].copy_(input_ids)
-        if plan is None:
-            plan = self.prompt_plan(view)
-        if not plan:
-            return
-        batch, mask = self.lwd_hash_state.build_batch(
-            view.req_ids,
-            view.num_scheduled_tokens,
-            view.num_computed_tokens_np,
-            view.prompt_len_np,
-        )
-        self._lwd_hash_experts.zero_()
-        self._lwd_hash_experts[: batch.shape[0]].copy_(batch)
-        self._lwd_hash_prompt_mask[: mask.shape[0]].copy_(mask)
 
     def _stage_window_extras(
         self,
@@ -248,16 +236,15 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         engram_offset = hash_offset + total_rows * layout.hash_bytes_per_token
         row = 0
         for window in staged.plan:
+            output = int(view.query_start_loc_np[window.req_index])
             if self.lwd_hash_state is not None:
                 tail_start = hash_offset + row * layout.hash_bytes_per_token
                 tail_end = tail_start + window.rows * layout.hash_bytes_per_token
                 expert_ids = self._decode_expert_ids(staged.device_payload[tail_start:tail_end], window.rows)
-                self.lwd_hash_state.add_chunk(
-                    window.req_id,
-                    int(view.prompt_len_np[window.req_index]),
-                    window.start,
-                    expert_ids,
-                )
+                # Write the received ids straight into the step buffer. No CPU
+                # round trip, so there is no blocking D2H here.
+                self._lwd_hash_experts[output : output + window.rows].copy_(expert_ids)
+                self._lwd_hash_prompt_mask[output : output + window.rows] = True
             if self.lwd_engram_inputs is not None:
                 tail_start = engram_offset + row * layout.engram_bytes_per_token
                 tail_end = tail_start + window.rows * layout.engram_bytes_per_token
@@ -272,7 +259,6 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                     self._lwd_image_spans.get(window.req_id, []),
                     embeds,
                 )
-                output = int(view.query_start_loc_np[window.req_index])
                 self.lwd_engram_inputs.write_prompt_hashes(window.req_index, output, hashes)
             row += window.rows
 
