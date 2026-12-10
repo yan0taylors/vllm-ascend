@@ -260,20 +260,27 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             if self.lwd_hash_state is not None:
                 tail_start = hash_offset + row * layout.hash_bytes_per_token
                 tail_end = tail_start + window.rows * layout.hash_bytes_per_token
+                started = time.monotonic()
                 expert_ids = self._decode_expert_ids(staged.device_payload[tail_start:tail_end], window.rows)
+                self._inj_trace.lap("hash_decode", started)
+                started = time.monotonic()
                 self.lwd_hash_state.add_chunk(
                     window.req_id,
                     int(view.prompt_len_np[window.req_index]),
                     window.start,
                     expert_ids,
                 )
+                self._inj_trace.lap("hash_add", started)
             if self.lwd_engram_inputs is not None:
                 tail_start = engram_offset + row * layout.engram_bytes_per_token
                 tail_end = tail_start + window.rows * layout.engram_bytes_per_token
+                started = time.monotonic()
                 hashes = self._decode_engram_hashes(staged.device_payload[tail_start:tail_end], window.rows)
+                self._inj_trace.lap("engram_decode", started)
                 embed_start = row * self.hidden_size
                 embed_end = embed_start + window.rows * self.hidden_size
                 embeds = staged.device_payload[embed_start:embed_end].view(window.rows, self.hidden_size)
+                started = time.monotonic()
                 self.lwd_engram_inputs.add_prompt_chunk(
                     window.req_id,
                     window.start,
@@ -281,8 +288,11 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                     self._lwd_image_spans.get(window.req_id, []),
                     embeds,
                 )
+                self._inj_trace.lap("engram_add", started)
                 output = int(view.query_start_loc_np[window.req_index])
+                started = time.monotonic()
                 self.lwd_engram_inputs.write_prompt_hashes(window.req_index, output, hashes)
+                self._inj_trace.lap("write_hashes", started)
             row += window.rows
 
     def _decode_expert_ids(self, seg: torch.Tensor, rows: int) -> torch.Tensor:
