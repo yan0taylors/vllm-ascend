@@ -18,6 +18,7 @@
 #
 
 import inspect
+import time
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -259,6 +260,11 @@ class NPUModelRunner(GPUModelRunner):
             device="cpu",
             pin_memory=True,
         )
+        # [itl-azy] Device timestamps of that D2H, so the consumer lap can be
+        # split into copy-queue delay and copy cost.
+        self.plen_producer_event = torch.npu.Event(enable_timing=True)
+        self.plen_copy_event = torch.npu.Event(enable_timing=True)
+        self.plen_trace_armed = False
 
         # NOTE: In GPUModelRunner, decode_query_len is initialized in load_model(),
         # +1 is hardcoded here but not in vllm.
@@ -1400,6 +1406,9 @@ class NPUModelRunner(GPUModelRunner):
         default_stream = torch.cuda.current_stream()
         assert self.num_computed_tokens_stream is not None
         assert self.num_computed_tokens_cpu is not None
+        # [itl-azy] Record on the default stream first: this pins the instant
+        # the snapshot becomes reusable (post_update's end), not the copy's.
+        self.plen_producer_event.record(default_stream)
         with torch.npu.stream(self.num_computed_tokens_stream):
             self.num_computed_tokens_stream.wait_stream(default_stream)
             self.num_computed_tokens_cpu.copy_(
@@ -1407,6 +1416,8 @@ class NPUModelRunner(GPUModelRunner):
                 non_blocking=True,
             )
             self.num_computed_tokens_event.record()
+            self.plen_copy_event.record()
+        self.plen_trace_armed = True
 
     def _update_seq_lens_cpu(
         self,
@@ -1419,17 +1430,37 @@ class NPUModelRunner(GPUModelRunner):
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            self.num_computed_tokens_event.synchronize()
+            # [itl-azy] Report the wait apart from the request loops below: only
+            # the wait can absorb delay produced outside this thread.
+            started = self.lwd_itl.stamp()
+            already_done = self.num_computed_tokens_event.query()
+            wait_cpu_s = 0.0
+            if not already_done:
+                cpu_started = time.thread_time()
+                self.num_computed_tokens_event.synchronize()
+                wait_cpu_s = time.thread_time() - cpu_started
+            self.lwd_itl.lap("plen_wait", started)
+            self.lwd_itl.note("plen_ready", int(already_done))
+            # Wall time close to this = spinning/working here; far above it =
+            # this thread was descheduled (GIL, comm thread, engine thread).
+            self.lwd_itl.note("plen_wait_cpu", f"{wait_cpu_s * 1e3:.3f}")
+            if self.plen_trace_armed:
+                # Queue delay plus cost of the 4KB copy that was submitted
+                # right after post_update. Independent of step compute time.
+                copy_lat_ms = self.plen_producer_event.elapsed_time(self.plen_copy_event)
+                self.lwd_itl.note("plen_copy_lat", f"{copy_lat_ms:.3f}")
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
+        started = self.lwd_itl.stamp()
         for i, req_id in enumerate(req_ids):  # type: ignore
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
             self.input_buffers.seq_lens_cpu[i] = num_computed_tokens + num_scheduled_tokens[req_id]
+        self.lwd_itl.lap("plen_apply", started)
 
     def _pad_query_start_loc_for_fia(
         self,
