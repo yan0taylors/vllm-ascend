@@ -864,11 +864,16 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
+        # [itl-azy] Split prepare_inputs so a slow step can be attributed.
+        started = self.lwd_itl.stamp()
         self._update_seq_lens_cpu(scheduler_output, req_ids)
+        self.lwd_itl.lap("inputs_plen_sync", started)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
+        started = self.lwd_itl.stamp()
         idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        self.lwd_itl.lap("inputs_h2d", started)
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -880,6 +885,7 @@ class NPUModelRunner(GPUModelRunner):
                 ],
                 dtype=np.int32,
             )
+        started = self.lwd_itl.stamp()
         attn_state = build_attn_state(
             self.vllm_config,
             self.input_buffers.seq_lens_np,
@@ -888,6 +894,7 @@ class NPUModelRunner(GPUModelRunner):
             num_valid_tokens,
             kv_cache_config=self.kv_cache_config,
         )
+        self.lwd_itl.lap("inputs_attn_state", started)
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
@@ -913,7 +920,9 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
+            started = self.lwd_itl.stamp()
             cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+            self.lwd_itl.lap("inputs_h2d", started)
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
@@ -949,7 +958,9 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
+        started = self.lwd_itl.stamp()
         async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        self.lwd_itl.lap("inputs_h2d", started)
 
         if adaptive_verification_active:
             cu_num_logits, query_start_loc, total_num_draft_tokens = adaptive_verification_manager.reallocate_drafts(
@@ -988,6 +999,7 @@ class NPUModelRunner(GPUModelRunner):
         # Keep input preparation tied to the actual prefill progress so the
         # prompt tail and MTP lookahead are populated even on a decode graph.
         if np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np):
+            started = self.lwd_itl.stamp()
             prepare_prefill_inputs(
                 self.input_buffers.input_ids,
                 self.req_states.next_prefill_tokens,
@@ -997,8 +1009,10 @@ class NPUModelRunner(GPUModelRunner):
                 self.req_states.prefill_len.gpu,
                 self.req_states.num_computed_tokens.gpu,
             )
+            self.lwd_itl.lap("inputs_dev_ops", started)
 
         # Prepare positions and seq_lens.
+        started = self.lwd_itl.stamp()
         prepare_pos_seq_lens(
             idx_mapping,
             query_start_loc,
@@ -1006,6 +1020,7 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.positions,
             self.input_buffers.seq_lens,
         )
+        self.lwd_itl.lap("inputs_dev_ops", started)
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1019,6 +1034,7 @@ class NPUModelRunner(GPUModelRunner):
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
+        started = self.lwd_itl.stamp()
         logits_indices = combine_sampled_and_draft_tokens(
             self.input_buffers.input_ids,
             idx_mapping,
@@ -1031,6 +1047,7 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
         )
+        self.lwd_itl.lap("inputs_dev_ops", started)
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
@@ -1049,6 +1066,7 @@ class NPUModelRunner(GPUModelRunner):
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
         pp_kwargs = {"max_seq_len_np": batch_req_state.max_seq_len_np}
+        started = self.lwd_itl.stamp()
         input_batch = AscendInputBatch(
             req_ids=req_ids,
             num_reqs=num_reqs,
@@ -1089,13 +1107,16 @@ class NPUModelRunner(GPUModelRunner):
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
         )
+        self.lwd_itl.lap("inputs_batch_obj", started)
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
         # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
+        started = self.lwd_itl.stamp()
         update_cos_sin(input_batch.positions)
+        self.lwd_itl.lap("inputs_cos_sin", started)
 
         return input_batch
 
