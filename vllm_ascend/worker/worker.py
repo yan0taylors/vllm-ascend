@@ -874,6 +874,18 @@ class NPUWorker(WorkerBase):
             self.torch_allocated / GiB_bytes,
         )
 
+    def _lwd_itl_phases(self) -> Any:
+        """[itl-azy] Step phases of the V2 model runner, or None for V1.
+
+        The record lives on the native runner so a centralized deployment and
+        an LWD one log the same fields for the same step.
+        """
+        phases = getattr(self, "_lwd_phases", None)
+        if phases is None:
+            phases = getattr(self.model_runner, "lwd_itl", None)
+            self._lwd_phases = phases
+        return phases
+
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -908,7 +920,13 @@ class NPUWorker(WorkerBase):
         if self.profiler is not None:
             self.profiler.step()
 
+        # [itl-azy] Host time of the whole execute_model call. The runner opens
+        # the phase record itself (it knows dummy runs); this is the container.
+        itl = self._lwd_itl_phases()
+        started = itl.stamp() if itl is not None else 0.0
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if itl is not None:
+            itl.lap("worker", started)
         if self.use_v2_model_runner and self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
@@ -946,7 +964,16 @@ class NPUWorker(WorkerBase):
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        # [itl-azy] The sampler closes the step's host work: time it and log the
+        # step's one line (no-op when the step record is not open, e.g. a dummy
+        # run or a pooling model).
+        itl = self._lwd_itl_phases()
+        started = itl.stamp() if itl is not None else 0.0
         output = self.model_runner.sample_tokens(grammar_output)
+        if itl is not None:
+            itl.lap("sample_tokens", started)
+            if self.rank == 0:
+                itl.emit("worker")
         _attach_profiling_chunk_execution_time(
             self.model_runner.ascend_config.scheduler_config.profiling_chunk_config,
             self.model_runner,

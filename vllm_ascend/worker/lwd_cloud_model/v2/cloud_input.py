@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+import time
 from typing import Any
 
 import torch
@@ -114,6 +115,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
 
         tp = get_tp_group()
         source_rank = self._up_source_rank(connection, tp.ranks)
+        # [embed-azy] The H2D copy and the TP broadcast are the two blocking
+        # parts of harvesting one window; time them apart.
+        started = time.monotonic()
         if source_rank == self._local_rank:
             device_payload, window_index, _ = super()._harvest_window(
                 plan,
@@ -125,13 +129,16 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             numel = sum(window.rows for window in plan) * self._elements_per_row()
             device_payload = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
             window_index = None
+        self._embed_trace.lap("h2d", started)
         if tp.world_size > 1:
+            started = time.monotonic()
             dist.broadcast(
                 device_payload,
                 src=source_rank,
                 group=tp.device_group,
                 async_op=True,
             ).wait()
+            self._embed_trace.lap("broadcast", started)
         return LwdStagedWindow(device_payload, window_index, plan)
 
     def _broadcast_lookahead(
@@ -179,7 +186,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             plan = self.prompt_plan(view)
         # Clear the step hash buffers before the inject writes the prompt rows
         # into them, so no row from the previous step reaches forward.
+        started = time.monotonic()
         self._begin_hash_batch(view, input_ids)
+        self._embed_trace.lap("hash", started)
         super().stage_prompt_window(
             view,
             inputs_embeds,
@@ -240,18 +249,25 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             if self.lwd_hash_state is not None:
                 tail_start = hash_offset + row * layout.hash_bytes_per_token
                 tail_end = tail_start + window.rows * layout.hash_bytes_per_token
+                started = time.monotonic()
                 expert_ids = self._decode_expert_ids(staged.device_payload[tail_start:tail_end], window.rows)
+                self._inj_trace.lap("hash_decode", started)
                 # Write the received ids straight into the step buffer. No CPU
                 # round trip, so there is no blocking D2H here.
+                started = time.monotonic()
                 self._lwd_hash_experts[output : output + window.rows].copy_(expert_ids)
                 self._lwd_hash_prompt_mask[output : output + window.rows] = True
+                self._inj_trace.lap("hash_add", started)
             if self.lwd_engram_inputs is not None:
                 tail_start = engram_offset + row * layout.engram_bytes_per_token
                 tail_end = tail_start + window.rows * layout.engram_bytes_per_token
+                started = time.monotonic()
                 hashes = self._decode_engram_hashes(staged.device_payload[tail_start:tail_end], window.rows)
+                self._inj_trace.lap("engram_decode", started)
                 embed_start = row * self.hidden_size
                 embed_end = embed_start + window.rows * self.hidden_size
                 embeds = staged.device_payload[embed_start:embed_end].view(window.rows, self.hidden_size)
+                started = time.monotonic()
                 self.lwd_engram_inputs.add_prompt_chunk(
                     window.req_id,
                     window.start,
@@ -259,7 +275,10 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                     self._lwd_image_spans.get(window.req_id, []),
                     embeds,
                 )
+                self._inj_trace.lap("engram_add", started)
+                started = time.monotonic()
                 self.lwd_engram_inputs.write_prompt_hashes(window.req_index, output, hashes)
+                self._inj_trace.lap("write_hashes", started)
             row += window.rows
 
     def _decode_expert_ids(self, seg: torch.Tensor, rows: int) -> torch.Tensor:
