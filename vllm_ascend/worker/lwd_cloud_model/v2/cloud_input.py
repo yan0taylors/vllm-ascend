@@ -77,6 +77,12 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             self._lwd_hash_step_tokens: int | None = None
 
     def bind_engram_inputs(self, engram_inputs: LwdEngramInputs) -> None:
+        depth = engram_inputs.dims.lookback_depth
+        if depth != self.up_payload_layout.engram_tail_ids:
+            raise ValueError(
+                f"[LWD] Engram look-back depth {depth} != UP payload tail ids "
+                f"{self.up_payload_layout.engram_tail_ids}"
+            )
         self.lwd_engram_inputs = engram_inputs
 
     def add_engram_request(self, req_id: str, prompt_len: int, spans: list[int]) -> None:
@@ -241,9 +247,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         if layout.num_engram_layers and self.lwd_engram_inputs is None:
             raise RuntimeError("[LWD] MRV2 received Engram hashes without the Engram state")
         total_rows = sum(window.rows for window in staged.plan)
-        hash_offset = total_rows * self.hidden_size
-        engram_offset = hash_offset + total_rows * layout.hash_bytes_per_token
+        hash_offset, engram_offset, _ = layout.segment_offsets(total_rows)
         row = 0
+        tails: list[tuple[LwdPromptWindow, int]] = []
         for window in staged.plan:
             output = int(view.query_start_loc_np[window.req_index])
             if self.lwd_hash_state is not None:
@@ -264,22 +270,52 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                 started = time.monotonic()
                 hashes = self._decode_engram_hashes(staged.device_payload[tail_start:tail_end], window.rows)
                 self._inj_trace.lap("engram_decode", started)
-                embed_start = row * self.hidden_size
-                embed_end = embed_start + window.rows * self.hidden_size
-                embeds = staged.device_payload[embed_start:embed_end].view(window.rows, self.hidden_size)
-                started = time.monotonic()
-                self.lwd_engram_inputs.add_prompt_chunk(
-                    window.req_id,
-                    window.start,
-                    self._lwd_prompt_lens[window.req_id],
-                    self._lwd_image_spans.get(window.req_id, []),
-                    embeds,
-                )
-                self._inj_trace.lap("engram_add", started)
                 started = time.monotonic()
                 self.lwd_engram_inputs.write_prompt_hashes(window.req_index, output, hashes)
                 self._inj_trace.lap("write_hashes", started)
+                tails.append((window, row))
             row += window.rows
+        if tails:
+            started = time.monotonic()
+            self._write_prompt_tails(staged, tails)
+            self._inj_trace.lap("engram_add", started)
+
+    def _write_prompt_tails(
+        self,
+        staged: LwdStagedWindow,
+        tails: list[tuple[LwdPromptWindow, int]],
+    ) -> None:
+        """Hand each window's edge-sent tail ids to its Engram record.
+
+        One D2H for the whole window: the ids are per request, so a sync per
+        request would reintroduce the host round trip this segment removes.
+        """
+        assert self.lwd_engram_inputs is not None
+        width = self.up_payload_layout.engram_tail_bytes_per_token
+        if width:
+            base = self.up_payload_layout.segment_offsets(
+                sum(window.rows for window in staged.plan)
+            )[2]
+            values = torch.stack(
+                [
+                    self._decode_engram_tail_ids(
+                        staged.device_payload[base + row * width : base + (row + 1) * width]
+                    )
+                    for _, row in tails
+                ]
+            ).cpu().numpy()
+        else:
+            values = np.zeros((len(tails), 0), dtype=np.int32)
+        for (window, _), ids in zip(tails, values):
+            self.lwd_engram_inputs.add_prompt_chunk(
+                window.req_id,
+                self._lwd_prompt_lens[window.req_id],
+                self._lwd_image_spans.get(window.req_id, []),
+                ids,
+            )
+
+    def _decode_engram_tail_ids(self, seg: torch.Tensor) -> torch.Tensor:
+        return seg.contiguous().to(torch.uint8).view(torch.int32)
 
     def _decode_expert_ids(self, seg: torch.Tensor, rows: int) -> torch.Tensor:
         return (

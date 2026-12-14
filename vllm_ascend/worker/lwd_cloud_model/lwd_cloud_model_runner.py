@@ -32,7 +32,6 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import (
     LwdEngramInputs,
     LwdStageToDevice,
     lwd_check_image_placeholder_spans,
-    lwd_embed_lookup,
 )
 from vllm_ascend.worker.lwd_cloud_model.lwd_mtp_proposer import (
     LwdMTPProposer,
@@ -194,7 +193,6 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         self.lwd_engram_inputs = LwdEngramInputs(
             engram_dims,
             self.device,
-            lwd_embed_lookup(self.get_model()),
             self.max_num_tokens,
             self.max_num_reqs,
             self.num_spec_tokens,
@@ -1130,7 +1128,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         layout = self.lwd_up_layout()
         total_rows = sum(window.rows for window in plan)
         # Same split as the wire payload: the broadcast window is one batch.
-        embeds, expert_ids, engram_hashes = layout.unpack(dev, total_rows)
+        embeds, expert_ids, engram_hashes, engram_tail_ids = layout.unpack(dev, total_rows)
         offsets: list[int] = []
         offset = 0
         for idx in range(len(self.input_batch.req_ids)):
@@ -1154,16 +1152,17 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             if engram is not None:
                 if engram_hashes is None:
                     raise RuntimeError(f"[Lwd][cloud-runner] missing UP Engram hashes for {window.req_id}")
+                if engram_tail_ids is None and engram.dims.lookback_depth:
+                    raise RuntimeError(f"[Lwd][cloud-runner] missing UP Engram tail ids for {window.req_id}")
                 # The first received chunk creates the record, even when a
                 # prefix hit makes its prompt offset nonzero.
                 spans = self._lwd_image_spans.get(window.req_id, [])
-                engram.add_prompt_chunk(
-                    window.req_id,
-                    window.start,
-                    prompt_len,
-                    spans,
-                    embeds[row : row + window.rows],
+                tail_ids = (
+                    engram_tail_ids[row].cpu().numpy()
+                    if engram_tail_ids is not None
+                    else np.zeros(0, dtype=np.int32)
                 )
+                engram.add_prompt_chunk(window.req_id, prompt_len, spans, tail_ids)
                 engram.write_prompt_hashes(
                     window.req_index,
                     output,

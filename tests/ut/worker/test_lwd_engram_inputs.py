@@ -12,7 +12,6 @@ from vllm.v1.worker.gpu.lwd.cloud_input import (
     LwdStagedWindow,
 )
 
-from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LwdEmbedLookup
 from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import LwdEngramDims, LwdEngramInputs
 from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import LwdReqEmbed
 from vllm_ascend.worker.lwd_cloud_model.v2.cloud_input import LwdAscendCloudInputAssembler
@@ -20,8 +19,7 @@ from vllm_ascend.worker.lwd_cloud_model.v2.model_state import LwdAscendCloudEngr
 from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 
-def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
-    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]], dtype=torch.bfloat16)
+def test_engram_tail_fills_from_the_edge_ids() -> None:
     dims = LwdEngramDims(
         num_layers=1,
         num_hash_cols=1,
@@ -32,13 +30,12 @@ def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
     inputs = LwdEngramInputs(
         dims,
         torch.device("cpu"),
-        LwdEmbedLookup(weight, vocab_start=0, vocab_size=4),
         max_num_tokens=4,
         max_num_reqs=1,
         num_spec_tokens=0,
     )
 
-    inputs.add_prompt_chunk("req", start=2, prompt_len=4, spans=[], embeds=weight[2:])
+    inputs.add_prompt_chunk("req", prompt_len=4, spans=[], tail_ids=np.array([3, 2], dtype=np.int32))
 
     record = inputs._records["req"]
     assert record.tail_complete
@@ -48,8 +45,11 @@ def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
 def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramInputs]:
     weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
     hashes = torch.tensor([[[101, 102]], [[103, 104]]], dtype=torch.int32)
-    layout = LwdUpPayloadLayout(hidden_size=2, num_engram_layers=1, num_engram_cols=2)
-    packed = layout.pack(weight, engram_hashes=hashes)
+    tail = torch.tensor([[1, 0], [1, 0]], dtype=torch.int32)
+    layout = LwdUpPayloadLayout(
+        hidden_size=2, num_engram_layers=1, num_engram_cols=2, engram_tail_ids=2
+    )
+    packed = layout.pack(weight, engram_hashes=hashes, engram_tail_ids=tail)
     dims = LwdEngramDims(
         num_layers=1,
         num_hash_cols=2,
@@ -60,7 +60,6 @@ def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramIn
     engram = LwdEngramInputs(
         dims,
         torch.device("cpu"),
-        LwdEmbedLookup(weight, vocab_start=0, vocab_size=2),
         max_num_tokens=2,
         max_num_reqs=1,
         num_spec_tokens=0,
@@ -85,7 +84,7 @@ def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramIn
         prompt_rows=2,
         hidden_size=2,
         tail_off=4,
-        tail_sizes=(0, 8),
+        tail_sizes=(0, 8, 8),
     )
     assembler.prompt_stage = SimpleNamespace(take_req=lambda req_id: request)
     plan = [LwdPromptWindow("req", 0, 0, 2)]
@@ -94,7 +93,7 @@ def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramIn
 
     assembler._stage_window_extras(plan, device_payload, 4)
 
-    assert assembler._elements_per_row() == 10
+    assert assembler._elements_per_row() == 18
     torch.testing.assert_close(device_payload, packed)
     view = LwdCloudBatchView(
         req_ids=["req"],

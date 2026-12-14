@@ -17,7 +17,6 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import (
     LwdEngramDims,
     LwdEngramInputs,
     LwdStageToDevice,
-    lwd_embed_lookup,
 )
 from vllm_ascend.worker.lwd_cloud_model.v2.cloud_input import (
     LwdAscendCloudInputAssembler,
@@ -83,12 +82,10 @@ class LwdAscendCloudEngramModelState(LwdAscendCloudModelState, EngramModelState)
         dims = LwdEngramDims.from_model_config(self.model_config)
         if dims is None:
             raise ValueError("[LWD] Engram state requires a model with Engram layers")
-        self.lwd_embed_lookup = lwd_embed_lookup(model)
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self.lwd_engram_inputs = LwdEngramInputs(
             dims,
             device,
-            self.lwd_embed_lookup,
             max(self.max_num_tokens, max_capture),
             self.max_num_reqs,
             vllm_config.num_speculative_tokens,

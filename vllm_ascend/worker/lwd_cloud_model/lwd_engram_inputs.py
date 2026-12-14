@@ -7,8 +7,8 @@ hash (the V4.1 model's ``prepare_engram_inputs``) what the edge sent instead:
 * ``external_hashes`` / ``external_rows``: the edge's bucket indices of this
   step's prompt rows (UP payload), replacing the native hashes of those rows;
 * the lookback window: for decode steps whose n-gram still reaches the
-  prompt, the ids of the prompt tail, looked back up from the embeddings the
-  tail rows already carry on the UP payload (``LwdEmbedLookup``);
+  prompt, the ids of the prompt tail, which the edge sends as its own UP
+  payload segment (``LwdUpPayloadLayout.engram_tail_ids``);
 * the model ``input_ids``: real ids on decode rows, 0 on prompt rows except
   the public image placeholder ids that MoE ``bias_vl`` and the Engram dead
   mask read.
@@ -30,11 +30,9 @@ import torch
 from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
-from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LWD_NO_EMBED_ROW, LwdEmbedLookup
 from vllm_ascend.worker.lwd_hash.lwd_up_payload import lwd_engram_payload_dims
 
 if TYPE_CHECKING:
-    from torch import nn
     from vllm.config import ModelConfig
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
@@ -105,45 +103,14 @@ class _LwdEngramRecord:
     tail_filled: np.ndarray
     """bool [lookback_depth], True once the cell holds its final value.
 
-    A tail position is filled by the chunk that carries its embedding, which
-    is not always the last one: a chunk boundary can split the tail. Cells of
-    positions before the prompt start need no chunk and start out filled.
+    Cells of positions before the prompt start and image placeholder cells are
+    filled when the record is created; the rest are filled by the tail ids the
+    edge sends.
     """
 
     @property
     def tail_complete(self) -> bool:
         return bool(self.tail_filled.all())
-
-
-def lwd_embed_lookup(model: nn.Module) -> LwdEmbedLookup:
-    """Reverse lookup of the model's own token embedding table.
-
-    The table is taken by name, not by type: the LM head and the Engram tables
-    are vocabulary embeddings too, and only this one is what the edge embedded
-    the prompt with.
-
-    Raises:
-        ValueError: The model has no token embedding table.
-    """
-    # Imported here: the module pulls in the vocabulary embedding layer, whose
-    # import chain only a loaded model needs.
-    from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-
-    embedding = next(
-        (
-            module
-            for name, module in model.named_modules()
-            if name.endswith("embed_tokens") and isinstance(module, VocabParallelEmbedding)
-        ),
-        None,
-    )
-    if embedding is None:
-        raise ValueError("[LWD] the cloud model has Engram layers but no token embedding table")
-    return LwdEmbedLookup(
-        embedding.weight,
-        embedding.shard_indices.org_vocab_start_index,
-        embedding.org_vocab_size,
-    )
 
 
 def lwd_check_image_placeholder_spans(req_id: str, spans: Sequence[int], has_engram: bool) -> None:
@@ -169,7 +136,6 @@ class LwdEngramInputs:
         self,
         dims: LwdEngramDims,
         device: torch.device,
-        embed_lookup: LwdEmbedLookup,
         max_num_tokens: int,
         max_num_reqs: int,
         num_spec_tokens: int,
@@ -179,8 +145,6 @@ class LwdEngramInputs:
         Args:
             dims: Engram dimensions of the cloud model.
             device: Device of the model, holding the step buffers.
-            embed_lookup: Reverse lookup of the cloud's embedding table, which
-                recovers the ids of the prompt tail.
             max_num_tokens: Row capacity of one step.
             max_num_reqs: Request capacity of one step.
             num_spec_tokens: Draft tokens per request and step.
@@ -189,7 +153,6 @@ class LwdEngramInputs:
         # The real chunk start trails the CPU count by at most the drafts, so
         # the tail can be needed while the CPU count is below this reach.
         self._tail_reach = dims.lookback_depth + num_spec_tokens
-        self._embed_lookup = embed_lookup
         self._records: dict[str, _LwdEngramRecord] = {}
         self._hashes = torch.zeros(
             max_num_tokens, dims.num_layers, dims.num_hash_cols, dtype=torch.int32, device=device
@@ -206,41 +169,46 @@ class LwdEngramInputs:
     def add_prompt_chunk(
         self,
         req_id: str,
-        start: int,
         prompt_len: int,
         spans: list[int],
-        embeds: torch.Tensor,
+        tail_ids: np.ndarray,
     ) -> None:
         """Create the record on the first received chunk and fill the prompt tail.
 
         The first received chunk can start after zero when prefix caching covers
         the prompt prefix. The full-request spans are supplied on every call and
         are read only when creating the record. The tail is the last
-        ``lookback_depth`` prompt positions, so its ids are looked up from the
-        embeddings of the chunk that holds them, which is the last one.
+        ``lookback_depth`` prompt positions, whose ids the edge sent with the
+        chunk; they do not depend on where the chunk starts.
 
         Args:
             req_id: The request this chunk belongs to.
-            start: Prompt offset of the chunk.
             prompt_len: Prompt tokens of the request.
             spans: Flattened image placeholder spans of the request.
-            embeds: ``[chunk tokens, hidden]`` UP embeddings of this chunk.
+            tail_ids: int ``[lookback_depth]`` ids of prompt positions
+                ``P - 1 - t``, newest first, as the edge sent them.
 
         Raises:
-            ValueError: The spans are malformed or fall outside the prompt.
+            ValueError: The spans are malformed, fall outside the prompt, or
+                the tail has the wrong length.
         """
+        if tail_ids.shape != (self.dims.lookback_depth,):
+            raise ValueError(
+                f"[LWD] Engram tail of {req_id} has shape {tail_ids.shape} "
+                f"!= ({self.dims.lookback_depth},)"
+            )
         record = self._records.get(req_id)
         if record is None:
             record = self._new_record(req_id, prompt_len, spans)
             self._records[req_id] = record
-        self._fill_tail(req_id, record, start, prompt_len, embeds)
+        self._fill_tail(req_id, record, prompt_len, tail_ids)
 
     def _new_record(self, req_id: str, prompt_len: int, spans: list[int]) -> _LwdEngramRecord:
         """A record with its image spans and an empty tail.
 
         Image positions take ``image_token_id`` straight away: the native dead
-        mask reads it as a pad, and their embedding is a vision tower output
-        that is in no table to look up. Positions before the prompt start keep
+        mask reads it as a pad, and their embedding is a vision tower output,
+        not a token-table row. Positions before the prompt start keep
         ``_LWD_NO_WINDOW_CELL``, as in the native window.
         """
         depth = self.dims.lookback_depth
@@ -257,50 +225,27 @@ class LwdEngramInputs:
         self,
         req_id: str,
         record: _LwdEngramRecord,
-        start: int,
         prompt_len: int,
-        embeds: torch.Tensor,
+        tail_ids: np.ndarray,
     ) -> None:
-        """Look up the tail ids this chunk carries the embeddings of.
+        """Write the edge-sent raw ids of this request's look-back tail.
 
-        A chunk boundary can fall inside the tail, so each chunk fills the tail
-        positions it holds and the record completes over as many chunks as the
-        tail spans.
-
-        A tail row that matches no table row is logged and left as an empty
-        window cell, so one bad Engram lookup does not take down the service.
+        The edge holds the whole prompt, so the ids arrive with the first chunk
+        and need no embedding round trip. Cells the record already filled --
+        image placeholders and positions before the prompt start -- keep their
+        value.
         """
-        positions = prompt_len - 1 - np.arange(self.dims.lookback_depth)
-        mine = ~record.tail_filled & (positions >= start) & (positions < start + embeds.shape[0])
-        if not mine.any():
+        pending = ~record.tail_filled
+        if not pending.any():
             return
-        rows = torch.from_numpy(positions[mine] - start).to(embeds.device)
-        ids = self._embed_lookup.lookup(embeds[rows])
-        if any(id_ == LWD_NO_EMBED_ROW for id_ in ids):
-            missing_positions = positions[mine][np.asarray(ids) == LWD_NO_EMBED_ROW].tolist()
-            lwd_logger.error(
-                "[LWD] Engram tail of %s at prompt positions %s holds %d embedding row(s) matching no row "
-                "of the cloud's embedding table: the edge and the cloud serve different weights, or the "
-                "rows arrived corrupted; missing_positions=%s lookup_ids=%s start=%d prompt_len=%d "
-                "chunk_rows=%s embed_shape=%s; continuing with those cells empty",
-                req_id,
-                positions[mine].tolist(),
-                ids.count(LWD_NO_EMBED_ROW),
-                missing_positions,
-                ids,
-                start,
-                prompt_len,
-                rows.tolist(),
-                tuple(embeds.shape),
-            )
-        record.tail_cells[mine] = ids
-        record.tail_filled[mine] = True
+        record.tail_cells[pending] = tail_ids[pending]
+        record.tail_filled[pending] = True
         if record.tail_complete:
             # Paired with the edge's "[engram] edge tail" line: the ids the
-            # cloud recovers have to be the ids the edge hashed, or the
-            # look-back window lands on wrong table rows, which nothing but
-            # the accuracy would show. Debug, not info: one line per request,
-            # carrying prompt ids.
+            # look-back window reads have to be the ids the edge hashed, or the
+            # window lands on wrong table rows, which nothing but the accuracy
+            # would show. Debug, not info: one line per request, carrying
+            # prompt ids.
             lwd_logger.debug(
                 "[engram] cloud tail req=%s prompt=%d ids=%s",
                 req_id,

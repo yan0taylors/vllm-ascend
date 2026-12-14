@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LwdEmbedLookup
 from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import (
     LwdEngramBatchView,
     LwdEngramDims,
@@ -29,16 +28,14 @@ def test_runner_uses_native_dspark_speculator(monkeypatch) -> None:
 
 
 def test_engram_lookback_uses_device_position_after_draft_rollback() -> None:
-    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
     engram = LwdEngramInputs(
         LwdEngramDims(1, 2, 3, 10, 11),
         torch.device("cpu"),
-        LwdEmbedLookup(weight, vocab_start=0, vocab_size=2),
         max_num_tokens=2,
         max_num_reqs=1,
         num_spec_tokens=2,
     )
-    engram.add_prompt_chunk("req", 0, 2, [], weight)
+    engram.add_prompt_chunk("req", 2, [], np.array([1, 0], dtype=np.int32))
     batch = LwdEngramBatchView(
         req_ids=["req"],
         num_computed_tokens=np.array([4], dtype=np.int32),
