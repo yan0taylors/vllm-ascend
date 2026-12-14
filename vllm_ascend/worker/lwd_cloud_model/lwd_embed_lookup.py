@@ -22,10 +22,16 @@ costs one extra comparison and never a wrong id.
 from __future__ import annotations
 
 import random
+import time
+from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from vllm.lwd_logger import lwd_logger
+
+if TYPE_CHECKING:
+    from vllm.v1.lwd_control.lwd_control_diag.lwd_itl_trace import LwdEmbedTrace
 
 LWD_NO_EMBED_ROW = -1
 """Id reported for an embedding row no table row matches."""
@@ -98,11 +104,12 @@ class LwdEmbedLookup:
         # syncs must not ride the caller's step stream.
         self._stream: torch.cuda.Stream | None = None
         lwd_logger.info(
-            "[engram] embed lookup: %d local rows from id %d, hidden %d, %d sharing a digest",
+            "[engram] embed lookup: %d local rows from id %d, hidden %d, %d sharing a digest, injective %s",
             num_local,
             vocab_start,
             self._hidden_size,
             shared,
+            self._digests_injective,
         )
 
     def _table_digests(self, num_local: int) -> torch.Tensor:
@@ -132,8 +139,14 @@ class LwdEmbedLookup:
         bits = rows.view(self._int_view).to(torch.int64).bitwise_and(self._element_mask)
         return (bits * self._weights).sum(dim=1)
 
-    def lookup(self, embeds: torch.Tensor, ready: torch.cuda.Event | None = None) -> list[int]:
-        """Raw ids of ``embeds``, ``LWD_NO_EMBED_ROW`` where no table row matches.
+    def lookup(
+        self,
+        embeds: torch.Tensor,
+        rows: np.ndarray | None = None,
+        ready: torch.cuda.Event | None = None,
+        trace: LwdEmbedTrace | None = None,
+    ) -> list[int]:
+        """Raw ids of ``embeds[rows]``, ``LWD_NO_EMBED_ROW`` where no row matches.
 
         A row equal to several table rows takes the lowest matching id, so
         every rank answers alike for a row its shard holds more than once.
@@ -144,24 +157,34 @@ class LwdEmbedLookup:
         previous step's forward.
 
         Args:
-            embeds: ``[rows, hidden]`` in the table's own dtype.
-            ready: Event recorded on the caller's stream once ``embeds`` is
-                materialized. The lookup starts after it. ``None`` runs the
-                lookup inline on the caller's stream.
+            embeds: ``[tokens, hidden]`` in the table's own dtype.
+            rows: Host-side offsets of the rows to resolve. ``None`` reads every
+                row of ``embeds``.
+            ready: Event marking ``embeds`` as written. The lookup starts after
+                it. ``None`` runs the lookup on the caller's stream.
+            trace: Optional sub-phase record of the lookup.
 
         Returns:
-            One id per row of ``embeds``.
+            One id per selected row.
 
         Raises:
             ValueError: The rows are of another width or dtype than the table;
                 converting them would change the bits an exact match needs.
         """
         if ready is None or embeds.device.type == "cpu":
-            return self._lookup(embeds)
+            return self._lookup(self._selected(embeds, rows), trace)
         stream = self._lookup_stream()
         with torch.cuda.stream(stream):
             stream.wait_event(ready)
-            return self._lookup(embeds)
+            return self._lookup(self._selected(embeds, rows), trace)
+
+    @staticmethod
+    def _selected(embeds: torch.Tensor, rows: np.ndarray | None) -> torch.Tensor:
+        """The rows to resolve, gathered on the current stream."""
+        if rows is None:
+            return embeds
+        index = torch.as_tensor(rows, dtype=torch.int64, device=embeds.device)
+        return embeds.index_select(0, index)
 
     def _lookup_stream(self) -> torch.cuda.Stream:
         """Own stream of the reverse lookup, created on first device use."""
@@ -169,7 +192,7 @@ class LwdEmbedLookup:
             self._stream = torch.cuda.Stream(device=self._weight.device)
         return self._stream
 
-    def _lookup(self, embeds: torch.Tensor) -> list[int]:
+    def _lookup(self, embeds: torch.Tensor, trace: LwdEmbedTrace | None = None) -> list[int]:
         if embeds.shape[1] != self._hidden_size:
             raise ValueError(f"[LWD] embedding rows of width {embeds.shape[1]} != table width {self._hidden_size}")
         if embeds.dtype != self._weight.dtype:
@@ -177,7 +200,7 @@ class LwdEmbedLookup:
                 f"[LWD] embedding rows of dtype {embeds.dtype} != table dtype {self._weight.dtype}; "
                 "an exact match reads the bits, which a conversion would change"
             )
-        found = self._local_ids(embeds)
+        found = self._local_ids(embeds, trace)
         # A row belongs to exactly one shard, so the lowest id over the ranks
         # is the finding of whichever rank holds it. A rank holding none sends
         # the miss sentinel, which no real id can lose to.
@@ -185,17 +208,24 @@ class LwdEmbedLookup:
 
         tp_group = get_tp_group() if dist.is_initialized() else None
         if tp_group is not None and tp_group.world_size > 1:
+            started = time.monotonic()
             device_found = found.to(self._weight.device)
             dist.all_reduce(device_found, op=dist.ReduceOp.MIN, group=tp_group.device_group)
             found = device_found.cpu()
+            if trace is not None:
+                trace.lap("tail_reduce", started)
         return [LWD_NO_EMBED_ROW if id_ == _LWD_MISS else int(id_) for id_ in found.tolist()]
 
-    def _local_ids(self, embeds: torch.Tensor) -> torch.Tensor:
+    def _local_ids(self, embeds: torch.Tensor, trace: LwdEmbedTrace | None = None) -> torch.Tensor:
         """Host int64 ``[rows]``: this shard's id of each row, else ``_LWD_MISS``."""
         found = torch.full((embeds.shape[0],), _LWD_MISS, dtype=torch.int64)
         if not self._digests.numel():
             return found
+        started = time.monotonic()
         digests = self._row_digests(embeds).cpu()
+        if trace is not None:
+            trace.lap("tail_digest", started)
+        started = time.monotonic()
         first = torch.searchsorted(self._digests, digests)
         if self._digests_injective:
             # One digest names one row, so the walk below could only confirm
@@ -204,6 +234,8 @@ class LwdEmbedLookup:
                 position = int(position)
                 if position < self._digests.numel() and int(self._digests[position]) == int(digest):
                     found[row] = int(self._rows[position]) + self._vocab_start
+            if trace is not None:
+                trace.lap("tail_confirm", started)
             return found
         # Equal digests are adjacent after the sort, so the first row of a
         # digest plus a walk forward visits exactly its candidates, in
@@ -216,4 +248,6 @@ class LwdEmbedLookup:
                 if torch.equal(self._weight[table_row], embeds[row]):
                     found[row] = table_row + self._vocab_start
                     break
+        if trace is not None:
+            trace.lap("tail_confirm", started)
         return found

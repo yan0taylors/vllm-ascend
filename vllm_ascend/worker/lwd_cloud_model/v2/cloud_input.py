@@ -48,6 +48,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         self.lwd_engram_inputs: LwdEngramInputs | None = None
         self._lwd_image_spans: dict[str, list[int]] = {}
         self._lwd_prompt_lens: dict[str, int] = {}
+        # [itl-azy] Marks this connection's window payload as copied, for the
+        # tail reverse lookup to start from instead of the step stream.
+        self._payload_ready: torch.cuda.Event | None = None
         config = vllm_config.model_config.hf_config
         self.up_payload_layout = LwdUpPayloadLayout.from_hf_config(hidden_size, config)
         num_hash_layers = hash_layer_count(config)
@@ -130,6 +133,14 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             device_payload = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
             window_index = None
         self._embed_trace.lap("h2d", started)
+        # The tail reverse lookup below reads this payload on its own stream.
+        # Start it from the copy stream: the step stream also carries the
+        # previous step's forward, which the host queues a step before the
+        # device runs it, so waiting on the step stream would wait for that.
+        self._payload_ready = None
+        if self._copy_stream is not None:
+            self._payload_ready = torch.cuda.Event()
+            self._payload_ready.record(self._copy_stream)
         if tp.world_size > 1:
             started = time.monotonic()
             dist.broadcast(
@@ -274,6 +285,8 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                     self._lwd_prompt_lens[window.req_id],
                     self._lwd_image_spans.get(window.req_id, []),
                     embeds,
+                    ready=self._payload_ready,
+                    trace=self._inj_trace,
                 )
                 self._inj_trace.lap("engram_add", started)
                 started = time.monotonic()

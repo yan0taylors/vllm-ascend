@@ -37,6 +37,7 @@ from vllm_ascend.worker.lwd_hash.lwd_up_payload import lwd_engram_payload_dims
 if TYPE_CHECKING:
     from torch import nn
     from vllm.config import ModelConfig
+    from vllm.v1.lwd_control.lwd_control_diag.lwd_itl_trace import LwdEmbedTrace
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 LwdStageToDevice = Callable[[np.ndarray, int], torch.Tensor]
@@ -211,6 +212,9 @@ class LwdEngramInputs:
         prompt_len: int,
         spans: list[int],
         embeds: torch.Tensor,
+        *,
+        ready: torch.cuda.Event | None = None,
+        trace: LwdEmbedTrace | None = None,
     ) -> None:
         """Create the record on the first received chunk and fill the prompt tail.
 
@@ -226,6 +230,9 @@ class LwdEngramInputs:
             prompt_len: Prompt tokens of the request.
             spans: Flattened image placeholder spans of the request.
             embeds: ``[chunk tokens, hidden]`` UP embeddings of this chunk.
+            ready: Event marking ``embeds`` as written, for a lookup that runs
+                off the caller's stream. ``None`` runs it inline.
+            trace: Optional sub-phase record of the lookup.
 
         Raises:
             ValueError: The spans are malformed or fall outside the prompt.
@@ -234,7 +241,7 @@ class LwdEngramInputs:
         if record is None:
             record = self._new_record(req_id, prompt_len, spans)
             self._records[req_id] = record
-        self._fill_tail(req_id, record, start, prompt_len, embeds)
+        self._fill_tail(req_id, record, start, prompt_len, embeds, ready=ready, trace=trace)
 
     def _new_record(self, req_id: str, prompt_len: int, spans: list[int]) -> _LwdEngramRecord:
         """A record with its image spans and an empty tail.
@@ -261,6 +268,9 @@ class LwdEngramInputs:
         start: int,
         prompt_len: int,
         embeds: torch.Tensor,
+        *,
+        ready: torch.cuda.Event | None = None,
+        trace: LwdEmbedTrace | None = None,
     ) -> None:
         """Look up the tail ids this chunk carries the embeddings of.
 
@@ -275,18 +285,8 @@ class LwdEngramInputs:
         mine = ~record.tail_filled & (positions >= start) & (positions < start + embeds.shape[0])
         if not mine.any():
             return
-        rows = torch.from_numpy(positions[mine] - start).to(embeds.device)
-        tail = embeds.index_select(0, rows)
-        # The lookup syncs the host a few times. Start it on its own stream once
-        # the rows are gathered: on the step stream every one of those syncs
-        # would wait for the previous step's forward, which this worker queues a
-        # step ahead of the device.
-        if tail.device.type == "cpu":
-            ids = self._embed_lookup.lookup(tail)
-        else:
-            ready = torch.cuda.Event()
-            ready.record()
-            ids = self._embed_lookup.lookup(tail, ready)
+        rows = positions[mine] - start
+        ids = self._embed_lookup.lookup(embeds, rows=rows, ready=ready, trace=trace)
         if any(id_ == LWD_NO_EMBED_ROW for id_ in ids):
             missing_positions = positions[mine][np.asarray(ids) == LWD_NO_EMBED_ROW].tolist()
             lwd_logger.error(
