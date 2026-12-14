@@ -26,6 +26,17 @@ from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId
 
 LwdStageKey = tuple[ConnectionId, int]
 
+_LWD_HOST_POOL_BLOCKS = 8
+"""Full-prompt pinned buffers kept for the next request instead of released.
+
+A request's buffer is a whole prompt of page-locked host memory, tens of
+megabytes. Releasing it hands it back to the platform, which must first wait
+for every transfer still reading it, and that wait lands on the step that
+finishes requests (see the ``[flush-azy]`` trace). Recycling the buffer for the
+next request of fitting size keeps the wait off that step; blocks past this cap
+are released as before, which bounds what the pool pins.
+"""
+
 
 def _stage_sort_key(key: LwdStageKey) -> tuple[int, int, int, int]:
     connection, seqno = key
@@ -282,6 +293,8 @@ class LwdHostStager:
         self._batch_reqs: dict[LwdStageKey, list[str]] = {}
         self._arrival_plan: dict[LwdStageKey, list[tuple[LwdReqEmbed, int, int]]] = {}
         self._refill_done: list[tuple[ConnectionId, str, int]] = []
+        self._host_pool: list[LwdBuffer] = []
+        self._pool_bytes = 0
         self._host_bytes = 0
         self._released_requests = 0
         self._aborted_requests = 0
@@ -290,6 +303,12 @@ class LwdHostStager:
     def host_bytes(self) -> int:
         with self._lock:
             return self._host_bytes
+
+    @property
+    def pooled_bytes(self) -> int:
+        """Host bytes held by recycled buffers, not owned by any request."""
+        with self._lock:
+            return self._pool_bytes
 
     @property
     def staged_count(self) -> int:
@@ -608,6 +627,10 @@ class LwdHostStager:
             freed = (req.numel + req.tail_numel) * 2
             self._host_bytes -= freed
             self._released_requests += 1
+            if not self._end_pending.get(req_id):
+                # No unpublished plan of this request is left, so nothing copies
+                # into its buffer any more and the next request may take it.
+                self._recycle_host_buffer(req.host)
         return freed
 
     def release_if_drained(self, seqno: LwdStageKey) -> bool:
@@ -786,11 +809,33 @@ class LwdHostStager:
         return segments
 
     def _make_host_buffer(self, numel: int) -> LwdBuffer:
+        recycled = self._take_pooled_buffer(numel)
+        if recycled is not None:
+            return recycled
         if self._empty_factory is not None:
             return self._empty_factory(numel)
         import torch
 
         return torch.empty(numel, dtype=torch.bfloat16, pin_memory=True)
+
+    def _take_pooled_buffer(self, numel: int) -> LwdBuffer | None:
+        """A recycled buffer holding at least ``numel`` elements, or None."""
+        for index, buffer in enumerate(self._host_pool):
+            if buffer.numel() >= numel:
+                self._pool_bytes -= buffer.numel() * 2
+                return self._host_pool.pop(index)
+        return None
+
+    def _recycle_host_buffer(self, buffer: LwdBuffer) -> None:
+        """Keep a released full-prompt buffer for the next request.
+
+        Called with the lock held. Past the cap the caller's buffer is dropped,
+        which is what releasing it always did.
+        """
+        if len(self._host_pool) >= _LWD_HOST_POOL_BLOCKS:
+            return
+        self._host_pool.append(buffer)
+        self._pool_bytes += buffer.numel() * 2
 
     def _make_device_buffer(self, numel: int) -> LwdBuffer:
         if self._device_factory is not None:

@@ -24,6 +24,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.lwd_logger import lwd_logger
+from vllm.v1.lwd_control.lwd_control_diag.lwd_itl_trace import LwdEmbedTrace
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
@@ -67,6 +68,23 @@ _LWD_EARLY_RECV_MAX_INFLIGHT = 2
 _LWD_HOST_STAGE_SLOTS = 2
 _LWD_SHUTDOWN_TIMEOUT_S = 5.0
 
+_LWD_FLUSH_TRACE_TAG = "[flush-azy]"
+"""Tag of the finished-flush trace: the sub-phases of the step's prologue.
+
+The prologue runs before the step's phase record opens (it lives on the model
+runner), so its cost would otherwise only surface as that step's `gap`.
+"""
+_LWD_FLUSH_LAPS = (
+    "total",
+    "post_recvs",
+    "flush_runner",
+    "flush_batches",
+    "flush_release",
+    "flush_drain",
+    "poll",
+)
+"""Emit order of the prologue sub-phases: the container, then its parts."""
+
 # The wire-layer peer-restart hook (registered at channel build time, when
 # no worker reference exists yet) reaches the endpoint worker through this
 # module singleton.
@@ -102,6 +120,7 @@ class LwdCloudWorker(LwdWorkerBase):
         super().init_device()
         self._lwd_down_next_seqno: dict[ConnectionId, int] = {}
         self._init_lwd_early_recv_state()
+        self._lwd_flush_trace = LwdEmbedTrace(tag=_LWD_FLUSH_TRACE_TAG, order=_LWD_FLUSH_LAPS)
         if self.use_v2_model_runner:
             from vllm_ascend.worker.lwd_cloud_model.v2.model_runner import (
                 LwdAscendCloudModelRunnerV2,
@@ -214,13 +233,29 @@ class LwdCloudWorker(LwdWorkerBase):
     # ------------------------------------------------------------------ #
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # [flush-azy] Host time of the step's prologue: the abort notices, the
+        # finished flush and the completion poll. The step's own phase record
+        # opens inside the runner and cannot attribute this work, so a step
+        # whose `gap` jumps gets its cause here. Logged only on the steps that
+        # finish requests, which are the ones the flush can cost.
+        trace = self._lwd_flush_trace
+        trace.reset(allow=True)
+        prologue = time.monotonic()
         self._lwd_up_post_recvs(scheduler_output)
+        trace.lap("post_recvs", prologue)
 
         # finished_req_ids releases runner and host-stage request state.
-        if scheduler_output.finished_req_ids:
+        flushing = bool(scheduler_output.finished_req_ids)
+        if flushing:
             self._lwd_cloud_flush_finished(scheduler_output.finished_req_ids)
 
+        started = time.monotonic()
         lwd_get_data_plane().poll_completions()  # lazy keepalive reap
+        if flushing:
+            trace.lap("poll", started)
+            trace.lap("total", prologue)
+            trace.note("rank", self.rank)
+            trace.emit()
         return super().execute_model(scheduler_output)
 
     def _lwd_up_post_recvs(self, scheduler_output: SchedulerOutput) -> None:
@@ -1063,16 +1098,38 @@ class LwdCloudWorker(LwdWorkerBase):
             super().shutdown()
 
     def _lwd_cloud_flush_finished(self, finished_req_ids: list[str]) -> None:
-        """Release runner bookkeeping and all host-stage request storage."""
+        """Release runner bookkeeping and all host-stage request storage.
+
+        Each part is timed into the prologue trace under its own name, so the
+        flush's cost is attributed to what it frees: the runner's request
+        state, the stager's index of held batches, the per-request buffers, and
+        the batch records that outlive them.
+        """
+        trace = getattr(self, "_lwd_flush_trace", None)
         lwd_logger.info("[Lwd][cloud-worker] flush finished reqs=%s", list(finished_req_ids))
+        started = time.monotonic()
         self.model_runner.lwd_release_finished(finished_req_ids)
+        if trace is not None:
+            trace.lap("flush_runner", started)
         if self._lwd_stager is None:
             return
+        started = time.monotonic()
+        seqnos = {req_id: self._lwd_stager.batches_holding(req_id) for req_id in finished_req_ids}
+        if trace is not None:
+            trace.lap("flush_batches", started)
+            trace.note("reqs", len(finished_req_ids))
+        started = time.monotonic()
         for req_id in finished_req_ids:
-            seqnos = self._lwd_stager.batches_holding(req_id)
             self._lwd_stager.release_request(req_id)
-            for seqno in seqnos:
+        if trace is not None:
+            trace.lap("flush_release", started)
+            trace.note("pool", self._lwd_stager.pooled_bytes)
+        started = time.monotonic()
+        for req_id, held in seqnos.items():
+            for seqno in held:
                 self._lwd_stager.release_if_drained(seqno)
+        if trace is not None:
+            trace.lap("flush_drain", started)
 
     def _register_lwd_prompt_embeds_provider(self) -> None:
         """Wire the draft proposer's first-pass prompt-embeds provider.
