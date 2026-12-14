@@ -202,6 +202,12 @@ class LwdEmbedLookup:
         A row equal to several table rows takes the lowest matching id, so
         every rank answers alike for a row its shard holds more than once.
 
+        Once the index has been replicated this is a local search and the
+        function enters no collective. That matters beyond latency: only the
+        rank that receives the UP frame keeps the prompt in host memory, so the
+        ranks that still read their rows off the device must not need a
+        reduction the host-side rank never joins.
+
         Args:
             embeds: ``[rows, hidden]`` in the table's own dtype.
 
@@ -219,6 +225,8 @@ class LwdEmbedLookup:
                 f"[LWD] embedding rows of dtype {embeds.dtype} != table dtype {self._weight.dtype}; "
                 "an exact match reads the bits, which a conversion would change"
             )
+        if self._host_index is not None:
+            return self._ids_by_host_digest(self._row_digests(embeds).cpu().tolist())
         found = self._local_ids(embeds)
         # A row belongs to exactly one shard, so the lowest id over the ranks
         # is the finding of whichever rank holds it. A rank holding none sends
@@ -231,6 +239,32 @@ class LwdEmbedLookup:
             dist.all_reduce(device_found, op=dist.ReduceOp.MIN, group=tp_group.device_group)
             found = device_found.cpu()
         return [LWD_NO_EMBED_ROW if id_ == _LWD_MISS else int(id_) for id_ in found.tolist()]
+
+    def _ids_by_host_digest(self, digests: list[int]) -> list[int]:
+        """Ids of the rows whose bits digest to ``digests``, searched on the host.
+
+        Args:
+            digests: One digest per queried row.
+
+        Returns:
+            One id per digest, ``LWD_NO_EMBED_ROW`` where none matches.
+
+        Raises:
+            RuntimeError: The replicated index is unavailable.
+
+        """
+        host_index = self._host_index
+        if host_index is None:
+            raise RuntimeError("[LWD] host digest index is unavailable")
+        index_digests, index_ids = host_index
+        found: list[int] = []
+        for digest in digests:
+            position = int(np.searchsorted(index_digests, digest))
+            if position < index_digests.size and int(index_digests[position]) == digest:
+                found.append(int(index_ids[position]))
+            else:
+                found.append(LWD_NO_EMBED_ROW)
+        return found
 
     def lookup_host(self, rows: torch.Tensor) -> list[int]:
         """Raw ids of CPU embedding rows, by digest of the replicated index.
@@ -273,15 +307,7 @@ class LwdEmbedLookup:
                 "an exact match reads the bits, which a conversion would change"
             )
         bits = rows.view(self._int_view).to(torch.int64).bitwise_and(self._element_mask)
-        digests, ids = host_index
-        found: list[int] = []
-        for digest in (bits * self._host_weights).sum(dim=1).tolist():
-            position = int(np.searchsorted(digests, digest))
-            if position < digests.size and int(digests[position]) == digest:
-                found.append(int(ids[position]))
-            else:
-                found.append(LWD_NO_EMBED_ROW)
-        return found
+        return self._ids_by_host_digest((bits * self._host_weights).sum(dim=1).tolist())
 
     def _local_ids(self, embeds: torch.Tensor) -> torch.Tensor:
         """Host int64 ``[rows]``: this shard's id of each row, else ``_LWD_MISS``."""
