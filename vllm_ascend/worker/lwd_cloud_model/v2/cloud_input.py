@@ -276,6 +276,9 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                 embed_start = row * self.hidden_size
                 embed_end = embed_start + window.rows * self.hidden_size
                 embeds = staged.device_payload[embed_start:embed_end].view(window.rows, self.hidden_size)
+                # The request's host buffer already holds these rows, so the tail
+                # ids are resolved there instead of on the device.
+                request = None if self.prompt_stage is None else self.prompt_stage.take_req(window.req_id)
                 started = time.monotonic()
                 self.lwd_engram_inputs.add_prompt_chunk(
                     window.req_id,
@@ -283,6 +286,7 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                     self._lwd_prompt_lens[window.req_id],
                     self._lwd_image_spans.get(window.req_id, []),
                     embeds,
+                    host_rows=None if request is None else request.host,
                 )
                 self._inj_trace.lap("engram_add", started)
                 started = time.monotonic()

@@ -8,9 +8,10 @@ hash (the V4.1 model's ``prepare_engram_inputs``) what the edge sent instead:
   step's prompt rows (UP payload), replacing the native hashes of those rows;
 * the lookback window: for decode steps whose n-gram still reaches the
   prompt, the ids of the prompt tail, looked back up from the embeddings the
-  tail rows carry on the UP payload (``LwdEmbedLookup``). The rows are staged
-  and looked up in the chunk that carries them, so the lookup's device sync
-  waits on that chunk's own copies instead of a later step's prefill forward;
+  tail rows carry on the UP payload (``LwdEmbedLookup``). The lookup runs on
+  the request's host buffer against a host copy of every shard's digests, so
+  it needs no device sync at all: on this worker a sync waits for however far
+  the host has already run ahead, which is up to a whole prefill forward;
 * the model ``input_ids``: real ids on decode rows, 0 on prompt rows except
   the public image placeholder ids that MoE ``bias_vl`` and the Engram dead
   mask read.
@@ -117,6 +118,8 @@ class _LwdEngramRecord:
     """Device [lookback_depth, hidden] rows staged for the deferred lookup."""
     tail_staged: np.ndarray | None = None
     """bool [lookback_depth], rows whose embeddings reached ``tail_embeds``."""
+    tail_hidden: int = 0
+    """Row width of the staged rows; also the stride into the host buffer."""
 
     @property
     def tail_complete(self) -> bool:
@@ -218,6 +221,7 @@ class LwdEngramInputs:
         prompt_len: int,
         spans: list[int],
         embeds: torch.Tensor,
+        host_rows: torch.Tensor | None = None,
     ) -> None:
         """Create the record on the first received chunk and fill the prompt tail.
 
@@ -227,8 +231,8 @@ class LwdEngramInputs:
         ``lookback_depth`` prompt positions, so the chunks that carry them stage
         their embeddings and resolve their ids here: at this point the host is
         at most one step's copies behind the device, while in the look-back step
-        it would already be a whole prefill forward ahead, and the lookup's
-        device sync would wait for that forward.
+        it would already be a whole prefill forward ahead, and the lookup would
+        wait for that forward.
 
         Args:
             req_id: The request this chunk belongs to.
@@ -236,6 +240,9 @@ class LwdEngramInputs:
             prompt_len: Prompt tokens of the request.
             spans: Flattened image placeholder spans of the request.
             embeds: ``[chunk tokens, hidden]`` UP embeddings of this chunk.
+            host_rows: The request's whole-prompt host buffer when the caller has
+                one; the ids are then resolved from it without touching the
+                device.
 
         Raises:
             ValueError: The spans are malformed or fall outside the prompt.
@@ -244,8 +251,8 @@ class LwdEngramInputs:
         if record is None:
             record = self._new_record(req_id, prompt_len, spans)
             self._records[req_id] = record
-        self._stage_tail(record, start, prompt_len, embeds)
-        self._resolve_tail(req_id, record, prompt_len)
+        self._stage_tail(record, start, prompt_len, embeds, host_rows)
+        self._resolve_tail(req_id, record, prompt_len, host_rows)
 
     def _new_record(self, req_id: str, prompt_len: int, spans: list[int]) -> _LwdEngramRecord:
         """A record with its image spans and an empty tail.
@@ -265,20 +272,24 @@ class LwdEngramInputs:
             tail_filled=image | (positions < 0),
         )
 
+    def _use_host_rows(self, host_rows: torch.Tensor | None) -> bool:
+        """True when the tail ids can be resolved from the prompt's host buffer."""
+        return host_rows is not None and self._embed_lookup.host_index_ready
+
     def _stage_tail(
         self,
         record: _LwdEngramRecord,
         start: int,
         prompt_len: int,
         embeds: torch.Tensor,
+        host_rows: torch.Tensor | None,
     ) -> None:
-        """Copy the tail rows this chunk carries aside for the lookup.
+        """Mark the tail rows this chunk carries, copying them only when needed.
 
-        Only the copy happens here, with Python-int rows on both sides: a device
-        index tensor would be a synchronous H2D that parks the host until every
-        transfer queued for this step has landed, and would report their whole
-        latency as this staging step. The ids are resolved immediately after, by
-        ``_resolve_tail``.
+        With a host buffer there is nothing to stage: the ids are read straight
+        from it. Otherwise the rows are copied aside with Python-int indices,
+        because a device index tensor would be a synchronous H2D that parks the
+        host until every transfer queued for this step has landed.
         """
         depth = self.dims.lookback_depth
         positions = prompt_len - 1 - np.arange(depth)
@@ -287,6 +298,10 @@ class LwdEngramInputs:
         staged = record.tail_staged
         mine = ~record.tail_filled & ~staged & (positions >= start) & (positions < start + embeds.shape[0])
         if not mine.any():
+            return
+        record.tail_hidden = embeds.shape[1]
+        if self._use_host_rows(host_rows):
+            staged[mine] = True
             return
         if record.tail_embeds is None:
             record.tail_embeds = torch.empty(
@@ -301,26 +316,51 @@ class LwdEngramInputs:
             record.tail_embeds[slot].copy_(embeds[offset])
             staged[slot] = True
 
-    def _resolve_tail(self, req_id: str, record: _LwdEngramRecord, prompt_len: int) -> None:
+    def _resolve_tail(
+        self,
+        req_id: str,
+        record: _LwdEngramRecord,
+        prompt_len: int,
+        host_rows: torch.Tensor | None = None,
+    ) -> None:
         """Recover the ids of the tail rows staged so far.
 
         Runs at the end of the chunk that stages them, not when the request
-        reads its look-back window: the lookup syncs the device, and by then the
-        host has run ahead into the next step. ``_window_host`` keeps calling it
-        as a fallback for a tail split across chunks. A row matching no table
-        row is logged and left as an empty window cell, so one bad lookup does
-        not take down the service.
+        reads its look-back window: by then the host has run ahead into the next
+        step. ``_window_host`` keeps calling it as a fallback for a tail split
+        across chunks. A row matching no table row is logged and left as an
+        empty window cell, so one bad lookup does not take down the service.
         """
-        if record.tail_complete or record.tail_embeds is None or record.tail_staged is None:
+        if record.tail_complete or record.tail_staged is None:
             return
         pending = record.tail_staged & ~record.tail_filled
         if not pending.any():
             return
-        positions = prompt_len - 1 - np.arange(self.dims.lookback_depth)
+        depth = self.dims.lookback_depth
+        positions = prompt_len - 1 - np.arange(depth)
         slots = np.flatnonzero(pending).tolist()
-        tail_embeds = torch.stack([record.tail_embeds[slot] for slot in slots])
+        if self._use_host_rows(host_rows):
+            hidden = record.tail_hidden
+            if not hidden:
+                return
+            span = int(positions[pending].max()) * hidden + hidden
+            if span > host_rows.numel():
+                raise ValueError(
+                    f"[LWD] {req_id}: prompt tail of {prompt_len} tokens reaches past its "
+                    f"{host_rows.numel() // hidden}-row host buffer"
+                )
+            tail_embeds = torch.stack(
+                [host_rows[int(position) * hidden : (int(position) + 1) * hidden] for position in positions[pending]]
+            )
+        elif record.tail_embeds is not None:
+            tail_embeds = torch.stack([record.tail_embeds[slot] for slot in slots])
+        else:
+            return
         started = time.monotonic()
-        ids = self._embed_lookup.lookup(tail_embeds)
+        if tail_embeds.device.type == "cpu":
+            ids = self._embed_lookup.lookup_host(tail_embeds)
+        else:
+            ids = self._embed_lookup.lookup(tail_embeds)
         lookup_ms = (time.monotonic() - started) * 1000.0
         if any(id_ == LWD_NO_EMBED_ROW for id_ in ids):
             missing_positions = positions[pending][np.asarray(ids) == LWD_NO_EMBED_ROW].tolist()

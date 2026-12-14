@@ -12,7 +12,7 @@ from vllm.v1.worker.gpu.lwd.cloud_input import (
     LwdStagedWindow,
 )
 
-from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LwdEmbedLookup
+from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LWD_NO_EMBED_ROW, LwdEmbedLookup
 from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import LwdEngramDims, LwdEngramInputs
 from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import LwdReqEmbed
 from vllm_ascend.worker.lwd_cloud_model.v2.cloud_input import LwdAscendCloudInputAssembler
@@ -43,6 +43,17 @@ def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
     record = inputs._records["req"]
     assert record.tail_complete
     assert record.tail_cells.tolist() == [3, 2]
+
+
+def test_embed_lookup_host_path_agrees_with_the_device_path() -> None:
+    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    lookup = LwdEmbedLookup(weight, vocab_start=0, vocab_size=2)
+
+    assert lookup.host_index_ready
+    assert lookup.lookup_host(weight.clone()) == lookup.lookup(weight.clone())
+    # A row no table row equals stays a miss on both paths.
+    missing = torch.tensor([[9.0, 9.0]], dtype=torch.bfloat16)
+    assert lookup.lookup_host(missing) == [LWD_NO_EMBED_ROW]
 
 
 def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramInputs]:

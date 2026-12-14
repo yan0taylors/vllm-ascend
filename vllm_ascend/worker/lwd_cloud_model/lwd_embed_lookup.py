@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import random
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from vllm.lwd_logger import lwd_logger
@@ -98,6 +99,75 @@ class LwdEmbedLookup:
             self._hidden_size,
             shared,
         )
+        # Host-side lookup: the digest weights, and every rank's shard digests,
+        # so a caller holding CPU rows can answer without touching the device.
+        self._host_weights = self._weights.cpu()
+        self._host_index = self._replicated_index(self._digests, self._rows)
+        if self._host_index is not None:
+            lwd_logger.info(
+                "[engram] embed lookup: host index holds %d rows of every shard",
+                self._host_index[0].size,
+            )
+
+    @property
+    def host_index_ready(self) -> bool:
+        """True when ``lookup_host`` can answer without the device."""
+        return self._host_index is not None
+
+    def _replicated_index(
+        self, digests: torch.Tensor, rows: torch.Tensor
+    ) -> "tuple[np.ndarray, np.ndarray] | None":
+        """Digests and ids of every rank's shard, for host-side lookups.
+
+        The table is TP-sharded, so one row lives on exactly one rank and a host
+        lookup limited to the local shard would miss every row it does not own.
+        Replicating the digests (not the weights) costs a couple of megabytes
+        per rank and lets each rank answer alone, which is what keeps the
+        recovery off the device path entirely.
+
+        Returns:
+            ``(digests, ids)`` sorted by digest then ascending id, or None when
+            the ranks cannot be reached and only ``lookup`` is available.
+        """
+        local = np.stack(
+            [digests.numpy(), (rows + self._vocab_start).numpy()],
+            axis=1,
+        )
+        try:
+            from vllm.distributed import get_tp_group
+
+            tp = get_tp_group() if dist.is_initialized() else None
+        except Exception:
+            tp = None
+        if tp is None or tp.world_size == 1:
+            return self._sorted_index(local[:, 0], local[:, 1])
+        gathered: list[object] = [None] * tp.world_size
+        try:
+            dist.all_gather_object(gathered, local, group=tp.device_group)
+        except Exception:
+            lwd_logger.warning(
+                "[engram] embed lookup: cannot replicate the digest index across %d ranks; "
+                "falling back to device lookups",
+                tp.world_size,
+            )
+            return None
+        parts = [part for part in gathered if isinstance(part, np.ndarray)]
+        if len(parts) != tp.world_size:
+            lwd_logger.warning(
+                "[engram] embed lookup: %d of %d ranks returned a digest index; "
+                "falling back to device lookups",
+                len(parts),
+                tp.world_size,
+            )
+            return None
+        merged = np.concatenate(parts, axis=0)
+        return self._sorted_index(merged[:, 0], merged[:, 1])
+
+    @staticmethod
+    def _sorted_index(digests: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Order by digest, then by ascending id, so the first hit is the lowest id."""
+        order = np.lexsort((ids, digests))
+        return digests[order], ids[order]
 
     def _table_digests(self, num_local: int) -> torch.Tensor:
         """Digest of each of the shard's first ``num_local`` rows."""
@@ -161,6 +231,57 @@ class LwdEmbedLookup:
             dist.all_reduce(device_found, op=dist.ReduceOp.MIN, group=tp_group.device_group)
             found = device_found.cpu()
         return [LWD_NO_EMBED_ROW if id_ == _LWD_MISS else int(id_) for id_ in found.tolist()]
+
+    def lookup_host(self, rows: torch.Tensor) -> list[int]:
+        """Raw ids of CPU embedding rows, by digest of the replicated index.
+
+        Same exact-match contract as ``lookup``, without touching the device: the
+        caller already holds the rows in pinned host memory, and every rank holds
+        the whole digest index, so one host search answers alone. That matters on
+        the worker path, where a device sync has to wait for whatever the host has
+        already run ahead of -- up to a whole prefill forward.
+
+        A digest collision resolves to the lowest matching id, exactly as the
+        device path does; a digest that matches nothing means the edge and the
+        cloud do not serve the same weights, and is reported as such.
+
+        Args:
+            rows: ``[rows, hidden]`` CPU tensor in the table's own dtype.
+
+        Returns:
+            One id per row of ``rows``.
+
+        Raises:
+            RuntimeError: The replicated index is unavailable.
+            ValueError: The rows are off the host, or of another width or dtype
+                than the table; converting them would change the bits an exact
+                match needs.
+
+        """
+        host_index = self._host_index
+        if host_index is None:
+            raise RuntimeError("[LWD] host digest index is unavailable; use lookup() instead")
+        if rows.device.type != "cpu":
+            raise ValueError(f"[LWD] host embedding rows must be on the host, got {rows.device}")
+        if rows.shape[1] != self._hidden_size:
+            raise ValueError(
+                f"[LWD] embedding rows of width {rows.shape[1]} != table width {self._hidden_size}"
+            )
+        if rows.dtype != self._weight.dtype:
+            raise ValueError(
+                f"[LWD] embedding rows of dtype {rows.dtype} != table dtype {self._weight.dtype}; "
+                "an exact match reads the bits, which a conversion would change"
+            )
+        bits = rows.view(self._int_view).to(torch.int64).bitwise_and(self._element_mask)
+        digests, ids = host_index
+        found: list[int] = []
+        for digest in (bits * self._host_weights).sum(dim=1).tolist():
+            position = int(np.searchsorted(digests, digest))
+            if position < digests.size and int(digests[position]) == digest:
+                found.append(int(ids[position]))
+            else:
+                found.append(LWD_NO_EMBED_ROW)
+        return found
 
     def _local_ids(self, embeds: torch.Tensor) -> torch.Tensor:
         """Host int64 ``[rows]``: this shard's id of each row, else ``_LWD_MISS``."""
