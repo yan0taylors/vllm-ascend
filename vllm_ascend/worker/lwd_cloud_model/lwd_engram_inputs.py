@@ -8,10 +8,10 @@ hash (the V4.1 model's ``prepare_engram_inputs``) what the edge sent instead:
   step's prompt rows (UP payload), replacing the native hashes of those rows;
 * the lookback window: for decode steps whose n-gram still reaches the
   prompt, the ids of the prompt tail, looked back up from the embeddings the
-  tail rows carry on the UP payload (``LwdEmbedLookup``). The lookup runs on
-  the request's host buffer against a host copy of every shard's digests, so
-  it needs no device sync at all: on this worker a sync waits for however far
-  the host has already run ahead, which is up to a whole prefill forward;
+  tail rows carry on the UP payload (``LwdEmbedLookup``). Both the lookup and
+  its answer stay on the device, in a per-request cell tensor: a host sync on
+  this worker waits for however far the host has already run ahead, which is
+  up to a whole prefill forward, and a prompt id may not reach the host at all;
 * the model ``input_ids``: real ids on decode rows, 0 on prompt rows except
   the public image placeholder ids that MoE ``bias_vl`` and the Engram dead
   mask read.
@@ -24,7 +24,7 @@ chunk start.
 
 from __future__ import annotations
 
-import time
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
@@ -104,22 +104,30 @@ class LwdEngramBatchView(NamedTuple):
 class _LwdEngramRecord:
     image_spans: np.ndarray
     """int64 [num_spans, 3], from the request's first received chunk."""
-    tail_cells: np.ndarray
-    """int64 [lookback_depth] window values of prompt positions ``P - 1 - t``."""
+    tail_cells: torch.Tensor
+    """Device int64 [lookback_depth] window values of prompt positions ``P - 1 - t``.
+
+    A view into the step buffer's slot of this request, so the window can gather
+    it without a copy per step. The ids are prompt ids: they may not leave the
+    device, and neither may the lookup that produces them.
+    """
     tail_filled: np.ndarray
     """bool [lookback_depth], True once the cell holds its final value.
 
-    A tail position is filled once the chunk carrying its embedding has arrived
-    and the deferred lookup has run; a chunk boundary can split the tail, so it
-    completes over as many chunks as the tail spans. Cells of positions before
-    the prompt start need no chunk and start out filled.
+    A tail position is filled by the chunk that carries its embedding, which
+    is not always the last one: a chunk boundary can split the tail. Cells of
+    positions before the prompt start, and of image placeholder positions, need
+    no chunk and start out filled.
     """
     tail_embeds: torch.Tensor | None = None
-    """Device [lookback_depth, hidden] rows staged for the deferred lookup."""
-    tail_staged: np.ndarray | None = None
-    """bool [lookback_depth], rows whose embeddings reached ``tail_embeds``."""
-    tail_hidden: int = 0
-    """Row width of the staged rows; also the stride into the host buffer."""
+    """Device [lookback_depth, hidden] rows looked up for this request's slots.
+
+    A slot that carries no prompt row of its own holds a table row instead, so
+    the batched lookup resolves every slot and the misses it reports are the
+    real ones.
+    """
+    slot: int = 0
+    """Row of the step buffer holding ``tail_cells``."""
 
     @property
     def tail_complete(self) -> bool:
@@ -208,8 +216,21 @@ class LwdEngramInputs:
         self._rows = torch.zeros(max_num_tokens, dtype=torch.bool, device=device)
         self._input_ids = torch.zeros(max_num_tokens, dtype=torch.int32, device=device)
         self._cols = torch.arange(dims.lookback_depth, device=device)
+        # One cell row per request, held on the device so a request's ids never
+        # leave it. A step gathers its requests' rows by slot number.
+        self._cell_slots = torch.full(
+            (max_num_reqs, dims.lookback_depth), _LWD_NO_WINDOW_CELL, dtype=torch.int64, device=device
+        )
+        self._free_slots = list(range(max_num_reqs - 1, -1, -1))
+        # Misses of the last resolution, counted on the device and read back one
+        # resolution later: a readback on the step that produced it would wait
+        # for the host to catch up with the device, which is the cost this path
+        # exists to avoid. The readback is a device-to-host copy, so it needs
+        # page-locked storage to be asynchronous (trivially pinned on a CPU).
+        self._tail_miss_pinned = device.type != "cpu"
+        self._tail_miss_report: tuple[torch.Tensor, str, int, int] | None = None
         self.row_codes_capacity = max_num_tokens
-        self.window_capacity = max_num_reqs * (1 + dims.lookback_depth)
+        self.window_capacity = 2 * max_num_reqs
         self._step_injected: set[int] = set()
         self._step_tokens: int | None = None
         self._step_row_codes: torch.Tensor | None = None
@@ -221,7 +242,6 @@ class LwdEngramInputs:
         prompt_len: int,
         spans: list[int],
         embeds: torch.Tensor,
-        host_rows: torch.Tensor | None = None,
     ) -> None:
         """Create the record on the first received chunk and fill the prompt tail.
 
@@ -229,52 +249,55 @@ class LwdEngramInputs:
         the prompt prefix. The full-request spans are supplied on every call and
         are read only when creating the record. The tail is the last
         ``lookback_depth`` prompt positions, so the chunks that carry them stage
-        their embeddings and resolve their ids here: at this point the host is
-        at most one step's copies behind the device, while in the look-back step
-        it would already be a whole prefill forward ahead, and the lookup would
-        wait for that forward.
+        their rows and resolve their ids here: at this point the host is at most
+        one step's copies behind the device, while in the look-back step it
+        would already be a whole prefill forward ahead.
 
         Args:
             req_id: The request this chunk belongs to.
             start: Prompt offset of the chunk.
             prompt_len: Prompt tokens of the request.
             spans: Flattened image placeholder spans of the request.
-            embeds: ``[chunk tokens, hidden]`` UP embeddings of this chunk.
-            host_rows: The request's whole-prompt host buffer when the caller has
-                one; the ids are then resolved from it without touching the
-                device.
+            embeds: ``[chunk tokens, hidden]`` UP embeddings of this chunk, on
+                device; both the staging and the lookup stay there.
 
         Raises:
-            ValueError: The spans are malformed or fall outside the prompt.
+            ValueError: The spans are malformed or fall outside the prompt, or
+                the request count exceeds the record capacity.
         """
         record = self._records.get(req_id)
         if record is None:
             record = self._new_record(req_id, prompt_len, spans)
             self._records[req_id] = record
-        self._stage_tail(record, start, prompt_len, embeds, host_rows)
-        self._resolve_tail(req_id, record, prompt_len, host_rows)
+        self._resolve_tail(req_id, record, prompt_len, self._stage_tail(record, start, prompt_len, embeds))
 
     def _new_record(self, req_id: str, prompt_len: int, spans: list[int]) -> _LwdEngramRecord:
-        """A record with its image spans and an empty tail.
+        """A record with its image spans, its cell slot and an empty tail.
 
         Image positions take ``image_token_id`` straight away: the native dead
         mask reads it as a pad, and their embedding is a vision tower output
         that is in no table to look up. Positions before the prompt start keep
-        ``_LWD_NO_WINDOW_CELL``, as in the native window.
+        ``_LWD_NO_WINDOW_CELL``, as in the native window. Both are written with
+        scalar fills of the slot, so the cells never pass through the host.
         """
+        if not self._free_slots:
+            raise ValueError(f"[LWD] Engram records of {req_id} exceed the {self._cell_slots.shape[0]} slots")
+        slot = self._free_slots.pop()
         depth = self.dims.lookback_depth
         image_spans = self._image_spans(req_id, prompt_len, spans)
         positions = prompt_len - 1 - np.arange(depth)
         image = (positions >= 0) & self._spans_cover(image_spans, positions)
+        cells = self._cell_slots[slot]
+        cells.fill_(_LWD_NO_WINDOW_CELL)
+        for index in np.flatnonzero(image).tolist():
+            cells[index] = self.dims.image_token_id
+        settled = image | (positions < 0)
         return _LwdEngramRecord(
             image_spans=image_spans,
-            tail_cells=np.where(image, self.dims.image_token_id, _LWD_NO_WINDOW_CELL),
-            tail_filled=image | (positions < 0),
+            tail_cells=cells,
+            tail_filled=settled,
+            slot=slot,
         )
-
-    def _use_host_rows(self, host_rows: torch.Tensor | None) -> bool:
-        """True when the tail ids can be resolved from the prompt's host buffer."""
-        return host_rows is not None and self._embed_lookup.host_index_ready
 
     def _stage_tail(
         self,
@@ -282,122 +305,85 @@ class LwdEngramInputs:
         start: int,
         prompt_len: int,
         embeds: torch.Tensor,
-        host_rows: torch.Tensor | None,
-    ) -> None:
-        """Mark the tail rows this chunk carries, copying them only when needed.
+    ) -> np.ndarray:
+        """Copy the tail rows this chunk carries into the record's row buffer.
 
-        With a host buffer there is nothing to stage: the ids are read straight
-        from it. Otherwise the rows are copied aside with Python-int indices,
-        because a device index tensor would be a synchronous H2D that parks the
-        host until every transfer queued for this step has landed.
+        Returns:
+            bool [lookback_depth]: the slots this chunk filled.
+
+        Rows are copied one at a time with Python-int coordinates: a device
+        index tensor would be a synchronous H2D, which parks the host behind
+        this step's prompt-window copy, broadcast and device copy, and reports
+        their whole latency here.
         """
         depth = self.dims.lookback_depth
         positions = prompt_len - 1 - np.arange(depth)
-        if record.tail_staged is None:
-            record.tail_staged = np.zeros(depth, dtype=bool)
-        staged = record.tail_staged
-        mine = ~record.tail_filled & ~staged & (positions >= start) & (positions < start + embeds.shape[0])
+        mine = ~record.tail_filled & (positions >= start) & (positions < start + embeds.shape[0])
         if not mine.any():
-            return
-        record.tail_hidden = embeds.shape[1]
-        if self._use_host_rows(host_rows):
-            staged[mine] = True
-            return
+            return mine
         if record.tail_embeds is None:
-            record.tail_embeds = torch.empty(
-                (depth, embeds.shape[1]),
-                dtype=embeds.dtype,
-                device=embeds.device,
-            )
-        # Python-int rows on both sides: a device index tensor would be a
-        # synchronous H2D, which parks the host behind this step's prompt-window
-        # copy, broadcast and device copy, and reports their whole latency here.
+            # Every slot holds a table row, so a slot this chunk does not carry
+            # still resolves and cannot be counted as a missing row.
+            record.tail_embeds = self._embed_lookup.filler_row.repeat(depth, 1)
         for slot, offset in zip(np.flatnonzero(mine).tolist(), (positions[mine] - start).tolist()):
             record.tail_embeds[slot].copy_(embeds[offset])
-            staged[slot] = True
+        return mine
 
     def _resolve_tail(
         self,
         req_id: str,
         record: _LwdEngramRecord,
         prompt_len: int,
-        host_rows: torch.Tensor | None = None,
+        mine: np.ndarray,
     ) -> None:
-        """Recover the ids of the tail rows staged so far.
+        """Recover the ids of the tail rows this chunk carried.
 
-        Runs at the end of the chunk that stages them, not when the request
-        reads its look-back window: by then the host has run ahead into the next
-        step. ``_window_host`` keeps calling it as a fallback for a tail split
-        across chunks. A row matching no table row is logged and left as an
-        empty window cell, so one bad lookup does not take down the service.
+        The lookup and the write into the cells are both device work, issued in
+        order on the step's stream, so nothing here waits for the device: the
+        cells are final once this returns, as far as the window that reads them
+        on the same stream is concerned. A row matching no table row is
+        counted, and reported at the next resolution, where its readback needs
+        no sync; the cell it leaves behind is an empty window cell, so one bad
+        lookup does not take down the service.
         """
-        if record.tail_complete or record.tail_staged is None:
+        self._report_tail_misses()
+        if not mine.any():
             return
-        pending = record.tail_staged & ~record.tail_filled
-        if not pending.any():
-            return
-        depth = self.dims.lookback_depth
-        positions = prompt_len - 1 - np.arange(depth)
-        slots = np.flatnonzero(pending).tolist()
-        if self._use_host_rows(host_rows):
-            hidden = record.tail_hidden
-            if not hidden:
-                return
-            span = int(positions[pending].max()) * hidden + hidden
-            if span > host_rows.numel():
-                raise ValueError(
-                    f"[LWD] {req_id}: prompt tail of {prompt_len} tokens reaches past its "
-                    f"{host_rows.numel() // hidden}-row host buffer"
-                )
-            tail_embeds = torch.stack(
-                [host_rows[int(position) * hidden : (int(position) + 1) * hidden] for position in positions[pending]]
-            )
-        elif record.tail_embeds is not None:
-            tail_embeds = torch.stack([record.tail_embeds[slot] for slot in slots])
-        else:
-            return
-        started = time.monotonic()
-        if tail_embeds.device.type == "cpu":
-            ids = self._embed_lookup.lookup_host(tail_embeds)
-        else:
-            ids = self._embed_lookup.lookup(tail_embeds)
-        lookup_ms = (time.monotonic() - started) * 1000.0
-        if any(id_ == LWD_NO_EMBED_ROW for id_ in ids):
-            missing_positions = positions[pending][np.asarray(ids) == LWD_NO_EMBED_ROW].tolist()
-            lwd_logger.error(
-                "[LWD] Engram tail of %s at prompt positions %s holds %d embedding row(s) matching no row "
-                "of the cloud's embedding table: the edge and the cloud serve different weights, or the "
-                "rows arrived corrupted; missing_positions=%s lookup_ids=%s slots=%s prompt_len=%d",
-                req_id,
-                positions[pending].tolist(),
-                ids.count(LWD_NO_EMBED_ROW),
-                missing_positions,
-                ids,
-                slots,
-                prompt_len,
-            )
-        record.tail_cells[pending] = ids
-        record.tail_filled[pending] = True
-        record.tail_embeds = None
+        ids = self._embed_lookup.lookup(record.tail_embeds)
+        for slot in np.flatnonzero(mine).tolist():
+            record.tail_cells[slot] = ids[slot]
+        record.tail_filled[mine] = True
+        misses = (ids == LWD_NO_EMBED_ROW).sum()
+        readback = torch.empty(1, dtype=torch.int64, pin_memory=self._tail_miss_pinned)
+        readback.copy_(misses, non_blocking=True)
+        self._tail_miss_report = (readback, req_id, prompt_len, int(mine.sum()))
         lwd_logger.info(
-            "[LWD] Engram tail resolved req=%s rows=%d lookup=%.3fms complete=%s",
+            "[LWD] Engram tail resolved req=%s rows=%d complete=%s",
             req_id,
-            len(ids),
-            lookup_ms,
+            int(mine.sum()),
             record.tail_complete,
         )
-        if record.tail_complete:
-            # Paired with the edge's "[engram] edge tail" line: the ids the
-            # cloud recovers have to be the ids the edge hashed, or the
-            # look-back window lands on wrong table rows, which nothing but
-            # the accuracy would show. Debug, not info: one line per request,
-            # carrying prompt ids.
-            lwd_logger.debug(
-                "[engram] cloud tail req=%s prompt=%d ids=%s",
-                req_id,
-                prompt_len,
-                record.tail_cells.tolist(),
-            )
+
+    def _report_tail_misses(self) -> None:
+        """Log the misses of the previous resolution, from its own readback."""
+        report = self._tail_miss_report
+        if report is None:
+            return
+        self._tail_miss_report = None
+        readback, req_id, prompt_len, rows = report
+        misses = int(readback[0])
+        if not misses:
+            return
+        lwd_logger.error(
+            "[LWD] Engram tail of %s: %d of the %d prompt rows resolved to no row of the cloud's "
+            "embedding table: the edge and the cloud serve different weights, or the rows arrived "
+            "corrupted (missing_rows=%d prompt_len=%d)",
+            req_id,
+            misses,
+            rows,
+            misses,
+            prompt_len,
+        )
 
     def _image_spans(self, req_id: str, prompt_len: int, spans: list[int]) -> np.ndarray:
         """Validated int64 ``[num_spans, 3]`` of ``(start, length, token_id)``.
@@ -514,13 +500,15 @@ class LwdEngramInputs:
         if window.shape[1] != depth:
             raise ValueError(f"[LWD] lookback window depth {window.shape[1]} != Engram lookback depth {depth}")
         window.fill_(_LWD_NO_WINDOW_CELL)
-        host = self._window_host(batch)
-        if host is None:
+        index = self._window_index(batch)
+        if index is None:
             return window
         num_reqs = len(batch.req_ids)
-        staged = stage(host, host.size)
+        staged = stage(index, index.size)
         prompt_lens = staged[:num_reqs].unsqueeze(1)
-        cells = staged[num_reqs:].view(num_reqs, depth)
+        # The cells themselves stay in their record's device slot: only the slot
+        # numbers travel, so no prompt id passes through the host.
+        cells = self._cell_slots[staged[num_reqs:]]
         first_rows = query_start_loc[:num_reqs].long().clamp_(max=positions.shape[0] - 1)
         starts = positions[first_rows].unsqueeze(1)
         tail_index = self._cols + prompt_lens - starts
@@ -531,24 +519,26 @@ class LwdEngramInputs:
         window[:num_reqs] = torch.where(live, cells.gather(1, tail_index), _LWD_NO_WINDOW_CELL)
         # Where the edge's tail ids actually land. The ids can travel intact
         # and still be read at the wrong column if `tail_index` is off, which
-        # no other log would show; only requests on their tail are listed.
-        # `live` is per cell, so reduce it to one flag per request first.
-        # Debug, not info: one line per request on its tail, every step.
-        for index in live.any(dim=1).nonzero().flatten().tolist():
-            lwd_logger.debug(
-                "[engram] cloud window req=%s start=%d prompt=%d tail_index=%s cells=%s",
-                batch.req_ids[index],
-                int(starts[index, 0]),
-                int(prompt_lens[index, 0]),
-                tail_index[index].tolist(),
-                window[index].tolist(),
-            )
+        # no other log would show; only requests on their tail are listed. The
+        # listing is a device readback, so it waits for the whole step's queue
+        # and costs that wait: debug only, one line per request on its tail.
+        if lwd_logger.isEnabledFor(logging.DEBUG):
+            for index_in_batch in live.any(dim=1).nonzero().flatten().tolist():
+                lwd_logger.debug(
+                    "[engram] cloud window req=%s start=%d prompt=%d tail_index=%s cells=%s",
+                    batch.req_ids[index_in_batch],
+                    int(starts[index_in_batch, 0]),
+                    int(prompt_lens[index_in_batch, 0]),
+                    tail_index[index_in_batch].tolist(),
+                    window[index_in_batch].tolist(),
+                )
         return window
 
-    def _window_host(self, batch: LwdEngramBatchView) -> np.ndarray | None:
-        """int64 ``[P (R) | tail cells (R, D)]``, cells -1 for requests off their tail.
+    def _window_index(self, batch: LwdEngramBatchView) -> np.ndarray | None:
+        """int64 ``[P (R) | cell slots (R)]``, or None when no request can reach its tail.
 
-        None when no request can still reach its prompt tail this step.
+        None when no request is close enough to its prompt tail for a cell to
+        come from it; every cell is then -1.
         """
         computed = batch.num_computed_tokens
         prompt_lens = batch.num_prompt_tokens
@@ -556,19 +546,20 @@ class LwdEngramInputs:
         if not reachable.any():
             return None
         num_reqs = len(batch.req_ids)
-        depth = self.dims.lookback_depth
-        host = np.full(num_reqs * (1 + depth), _LWD_NO_WINDOW_CELL, dtype=np.int64)
+        host = np.zeros(2 * num_reqs, dtype=np.int64)
         host[:num_reqs] = prompt_lens
-        cells = host[num_reqs:].reshape(num_reqs, depth)
+        slots = host[num_reqs:]
         for index in np.flatnonzero(reachable):
             req_id = batch.req_ids[index]
             record = self._records.get(req_id)
             if record is None:
                 raise ValueError(f"[LWD] {req_id} reaches its prompt tail without an Engram record")
-            self._resolve_tail(req_id, record, int(prompt_lens[index]))
             if not record.tail_complete:
-                raise ValueError(f"[LWD] {req_id} reaches its prompt tail without an Engram record")
-            cells[index] = record.tail_cells
+                raise ValueError(
+                    f"[LWD] {req_id} reaches its prompt tail with "
+                    f"{int((~record.tail_filled).sum())} cell(s) still unfilled"
+                )
+            slots[index] = record.slot
         return host
 
     def model_input_ids(self, input_ids: torch.Tensor, num_tokens_padded: int) -> torch.Tensor:
@@ -608,7 +599,10 @@ class LwdEngramInputs:
         self._step_row_codes = None
 
     def release(self, req_id: str) -> None:
-        self._records.pop(req_id, None)
+        """Drop one record and hand its cell slot back to the next request."""
+        record = self._records.pop(req_id, None)
+        if record is not None:
+            self._free_slots.append(record.slot)
 
     def release_consumed(self, requests: Mapping[str, CachedRequestState]) -> None:
         """Drop the records of requests this batch no longer holds.
@@ -622,4 +616,4 @@ class LwdEngramInputs:
         """
         for req_id in list(self._records):
             if req_id not in requests:
-                del self._records[req_id]
+                self.release(req_id)

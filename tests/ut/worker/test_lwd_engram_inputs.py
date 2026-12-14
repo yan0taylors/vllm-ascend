@@ -45,15 +45,54 @@ def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
     assert record.tail_cells.tolist() == [3, 2]
 
 
-def test_embed_lookup_host_path_agrees_with_the_device_path() -> None:
+def test_embed_lookup_resolves_rows_and_reports_misses() -> None:
     weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
     lookup = LwdEmbedLookup(weight, vocab_start=0, vocab_size=2)
 
-    assert lookup.host_index_ready
-    assert lookup.lookup_host(weight.clone()) == lookup.lookup(weight.clone())
-    # A row no table row equals stays a miss on both paths.
-    missing = torch.tensor([[9.0, 9.0]], dtype=torch.bfloat16)
-    assert lookup.lookup_host(missing) == [LWD_NO_EMBED_ROW]
+    assert lookup.lookup(weight.clone()).tolist() == [0, 1]
+    # A row no table row equals stays a miss, and the answer never leaves the
+    # table's device.
+    missing = torch.tensor([[9.0, 9.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    ids = lookup.lookup(missing)
+    assert ids.tolist() == [LWD_NO_EMBED_ROW, 1]
+    assert ids.device == weight.device
+    # The filler row is a real row of the table, so an unread slot resolves.
+    assert lookup.lookup(lookup.filler_row.unsqueeze(0)).tolist() == [0]
+
+
+def test_engram_tail_row_outside_the_table_leaves_an_empty_cell() -> None:
+    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    dims = LwdEngramDims(
+        num_layers=1,
+        num_hash_cols=1,
+        max_ngram_size=3,
+        image_token_id=10,
+        image_pad_token_id=11,
+    )
+    inputs = LwdEngramInputs(
+        dims,
+        torch.device("cpu"),
+        LwdEmbedLookup(weight, vocab_start=0, vocab_size=2),
+        max_num_tokens=2,
+        max_num_reqs=2,
+        num_spec_tokens=0,
+    )
+
+    # A row the cloud's table does not hold: the edge and the cloud disagree.
+    foreign = torch.tensor([[4.0, 5.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    inputs.add_prompt_chunk("foreign", start=0, prompt_len=2, spans=[], embeds=foreign)
+
+    assert inputs._records["foreign"].tail_cells.tolist() == [1, LWD_NO_EMBED_ROW]
+    readback, req_id, prompt_len, rows = inputs._tail_miss_report
+    assert (req_id, prompt_len, rows) == ("foreign", 2, 2)
+    assert readback[0].item() == 1
+
+    # The next resolution reports the previous one: its readback is already
+    # on the host, so reporting it costs the step nothing.
+    inputs.add_prompt_chunk("local", start=0, prompt_len=2, spans=[], embeds=weight)
+
+    assert inputs._records["local"].tail_cells.tolist() == [1, 0]
+    assert inputs._tail_miss_report[1] == "local"
 
 
 def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramInputs]:
