@@ -21,6 +21,7 @@ chunk start.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
@@ -275,7 +276,17 @@ class LwdEngramInputs:
         if not mine.any():
             return
         rows = torch.from_numpy(positions[mine] - start).to(embeds.device)
-        ids = self._embed_lookup.lookup(embeds[rows])
+        tail = embeds.index_select(0, rows)
+        # The lookup syncs the host a few times. Start it on its own stream once
+        # the rows are gathered: on the step stream every one of those syncs
+        # would wait for the previous step's forward, which this worker queues a
+        # step ahead of the device.
+        if tail.device.type == "cpu":
+            ids = self._embed_lookup.lookup(tail)
+        else:
+            ready = torch.cuda.Event()
+            ready.record()
+            ids = self._embed_lookup.lookup(tail, ready)
         if any(id_ == LWD_NO_EMBED_ROW for id_ in ids):
             missing_positions = positions[mine][np.asarray(ids) == LWD_NO_EMBED_ROW].tolist()
             lwd_logger.error(
@@ -442,16 +453,19 @@ class LwdEngramInputs:
         # and still be read at the wrong column if `tail_index` is off, which
         # no other log would show; only requests on their tail are listed.
         # `live` is per cell, so reduce it to one flag per request first.
-        # Debug, not info: one line per request on its tail, every step.
-        for index in live.any(dim=1).nonzero().flatten().tolist():
-            lwd_logger.debug(
-                "[engram] cloud window req=%s start=%d prompt=%d tail_index=%s cells=%s",
-                batch.req_ids[index],
-                int(starts[index, 0]),
-                int(prompt_lens[index, 0]),
-                tail_index[index].tolist(),
-                window[index].tolist(),
-            )
+        # Debug, not info: one line per request on its tail, every step. The
+        # flags live on the device, so the dump costs a dynamic-shape D2H and
+        # runs only when the line is going to be formatted.
+        if lwd_logger.isEnabledFor(logging.DEBUG):
+            for index in live.any(dim=1).nonzero().flatten().tolist():
+                lwd_logger.debug(
+                    "[engram] cloud window req=%s start=%d prompt=%d tail_index=%s cells=%s",
+                    batch.req_ids[index],
+                    int(starts[index, 0]),
+                    int(prompt_lens[index, 0]),
+                    tail_index[index].tolist(),
+                    window[index].tolist(),
+                )
         return window
 
     def _window_host(self, batch: LwdEngramBatchView) -> np.ndarray | None:

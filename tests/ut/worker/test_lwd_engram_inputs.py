@@ -45,6 +45,15 @@ def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
     assert record.tail_cells.tolist() == [3, 2]
 
 
+def test_engram_lookup_keeps_the_lowest_id_when_digests_collide() -> None:
+    # Two identical rows share a digest, so the shard is not injective: the
+    # lookup has to confirm the candidate bitwise instead of trusting the digest.
+    weight = torch.tensor([[0.0, 1.0], [0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    lookup = LwdEmbedLookup(weight, vocab_start=0, vocab_size=3)
+
+    assert lookup.lookup(weight[1:2]) == [0]
+
+
 def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramInputs]:
     weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
     hashes = torch.tensor([[[101, 102]], [[103, 104]]], dtype=torch.int32)

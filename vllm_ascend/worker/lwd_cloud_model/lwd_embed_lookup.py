@@ -91,6 +91,12 @@ class LwdEmbedLookup:
         self._digests, order = torch.sort(digests, stable=True)
         self._rows = order.to(torch.int64)
         shared = int((self._digests[1:] == self._digests[:-1]).sum()) if num_local > 1 else 0
+        # Distinct digests name distinct rows, so on such a shard a digest hit
+        # is the row itself and the candidate walk would only add host syncs.
+        self._digests_injective = shared == 0
+        # Created on first device use: the search runs on the host, but its
+        # syncs must not ride the caller's step stream.
+        self._stream: torch.cuda.Stream | None = None
         lwd_logger.info(
             "[engram] embed lookup: %d local rows from id %d, hidden %d, %d sharing a digest",
             num_local,
@@ -126,14 +132,22 @@ class LwdEmbedLookup:
         bits = rows.view(self._int_view).to(torch.int64).bitwise_and(self._element_mask)
         return (bits * self._weights).sum(dim=1)
 
-    def lookup(self, embeds: torch.Tensor) -> list[int]:
+    def lookup(self, embeds: torch.Tensor, ready: torch.cuda.Event | None = None) -> list[int]:
         """Raw ids of ``embeds``, ``LWD_NO_EMBED_ROW`` where no table row matches.
 
         A row equal to several table rows takes the lowest matching id, so
         every rank answers alike for a row its shard holds more than once.
 
+        The call syncs the host a few times. When ``ready`` is given it runs on
+        its own stream instead of the caller's: the caller's step stream is a
+        step ahead of the device, where each sync would otherwise wait for the
+        previous step's forward.
+
         Args:
             embeds: ``[rows, hidden]`` in the table's own dtype.
+            ready: Event recorded on the caller's stream once ``embeds`` is
+                materialized. The lookup starts after it. ``None`` runs the
+                lookup inline on the caller's stream.
 
         Returns:
             One id per row of ``embeds``.
@@ -142,6 +156,20 @@ class LwdEmbedLookup:
             ValueError: The rows are of another width or dtype than the table;
                 converting them would change the bits an exact match needs.
         """
+        if ready is None or embeds.device.type == "cpu":
+            return self._lookup(embeds)
+        stream = self._lookup_stream()
+        with torch.cuda.stream(stream):
+            stream.wait_event(ready)
+            return self._lookup(embeds)
+
+    def _lookup_stream(self) -> torch.cuda.Stream:
+        """Own stream of the reverse lookup, created on first device use."""
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device=self._weight.device)
+        return self._stream
+
+    def _lookup(self, embeds: torch.Tensor) -> list[int]:
         if embeds.shape[1] != self._hidden_size:
             raise ValueError(f"[LWD] embedding rows of width {embeds.shape[1]} != table width {self._hidden_size}")
         if embeds.dtype != self._weight.dtype:
@@ -168,10 +196,18 @@ class LwdEmbedLookup:
         if not self._digests.numel():
             return found
         digests = self._row_digests(embeds).cpu()
+        first = torch.searchsorted(self._digests, digests)
+        if self._digests_injective:
+            # One digest names one row, so the walk below could only confirm
+            # what the digest already decided, at a device sync per candidate.
+            for row, (position, digest) in enumerate(zip(first.tolist(), digests.tolist())):
+                position = int(position)
+                if position < self._digests.numel() and int(self._digests[position]) == int(digest):
+                    found[row] = int(self._rows[position]) + self._vocab_start
+            return found
         # Equal digests are adjacent after the sort, so the first row of a
         # digest plus a walk forward visits exactly its candidates, in
         # ascending row order: the first bitwise match is the lowest id.
-        first = torch.searchsorted(self._digests, digests)
         for row, (position, digest) in enumerate(zip(first.tolist(), digests.tolist())):
             for candidate in range(int(position), self._digests.numel()):
                 if int(self._digests[candidate]) != digest:
