@@ -71,10 +71,23 @@ def _iter_logger_names(prefix: str | None = None) -> list[str]:
     return names
 
 
+def _is_lwd_logger(name: str) -> bool:
+    """LWD loggers keep levels chosen by VLLM_LWD_LOG_LEVEL / the file setup."""
+    return name == "vllm.lwd" or name.startswith("vllm.lwd.")
+
+
+def _is_lwd_handler(handler: logging.Handler) -> bool:
+    """LWD file handlers carry their own level and must not follow ascend_log."""
+    return type(handler).__name__ == "LwdLogFileHandler"
+
+
 def _set_logger_tree_level(prefix: str, level: int) -> None:
-    logging.getLogger(prefix).setLevel(level)
+    if not _is_lwd_logger(prefix):
+        logging.getLogger(prefix).setLevel(level)
     dotted = prefix + "."
     for name in _iter_logger_names():
+        if _is_lwd_logger(name):
+            continue
         if name == prefix or name.startswith(dotted):
             logging.getLogger(name).setLevel(level)
 
@@ -135,11 +148,29 @@ def apply_ascend_log_level(
             h.setLevel(logging.DEBUG)
 
     vllm_logger = logging.getLogger("vllm")
-    vllm_logger.setLevel(default_level)
+    vllm_has_lwd_file = any(_is_lwd_handler(h) for h in vllm_logger.handlers)
+    if vllm_has_lwd_file:
+        # A lower logger level is required for the LWD file handler to still
+        # see WARNING records, so lift the other handlers to keep the console
+        # at ascend_log's level.
+        vllm_logger.setLevel(min(default_level, logging.WARNING))
+        for h in vllm_logger.handlers:
+            if _is_lwd_handler(h):
+                continue
+            base_level = getattr(h, "_ascend_base_level", h.level)
+            setattr(h, "_ascend_base_level", base_level)
+            if default_level > logging.WARNING:
+                h.setLevel(max(base_level, default_level))
+            elif needs_debug:
+                h.setLevel(min(base_level, logging.DEBUG))
+            else:
+                h.setLevel(base_level)
+    else:
+        vllm_logger.setLevel(default_level)
     for name in _iter_logger_names("vllm_ascend"):
         logging.getLogger(name).setLevel(default_level)
     for name in _iter_logger_names("vllm"):
-        if name != "vllm":
+        if name != "vllm" and not _is_lwd_logger(name):
             logging.getLogger(name).setLevel(default_level)
 
     for prefix, level_name in overrides.items():
@@ -150,6 +181,8 @@ def apply_ascend_log_level(
             if h.level > logging.DEBUG:
                 h.setLevel(logging.DEBUG)
         for h in vllm_logger.handlers:
+            if _is_lwd_handler(h):
+                continue
             if h.level > logging.DEBUG:
                 h.setLevel(logging.DEBUG)
 
