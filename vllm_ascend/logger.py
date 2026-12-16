@@ -12,10 +12,11 @@ Provides two logging mechanisms:
 
 import logging
 import os
+import socket
 import sys
 from datetime import datetime
 from types import MethodType
-from typing import cast
+from typing import Any, cast
 
 from vllm import envs
 from vllm.logger import _METHODS_TO_PATCH, _VllmLogger
@@ -269,17 +270,26 @@ class RotatingAscendFileHandler(logging.FileHandler):
     """FileHandler that rotates log files when they exceed a size limit.
 
     Naming convention:
-        vllm_ascend_{timestamp}_{pid}.log          <- first file
-        vllm_ascend_{timestamp}_{pid}_002.log       <- second file
-        vllm_ascend_{timestamp}_{pid}_003.log       <- third file
+        vllm_ascend_{timestamp}_{instance}_{pid}.log          <- first file
+        vllm_ascend_{timestamp}_{instance}_{pid}_002.log      <- second file
+        vllm_ascend_{timestamp}_{instance}_{pid}_003.log      <- third file
+
+    `instance` identifies the service instance and host, since instances of
+    one deployment share a run directory but run in separate containers.
     """
 
-    def __init__(self, log_dir: str, max_bytes: int = _LOG_MAX_BYTES) -> None:
+    def __init__(
+        self,
+        log_dir: str,
+        max_bytes: int = _LOG_MAX_BYTES,
+        instance_tag: str | None = None,
+    ) -> None:
         self._log_dir = log_dir
         self._max_bytes = max_bytes
         self._sequence = 1
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self._base_name = f"vllm_ascend_{timestamp}_{os.getpid()}"
+        tag = instance_tag or socket.gethostname()
+        self._base_name = f"vllm_ascend_{timestamp}_{tag}_{os.getpid()}"
         log_file = os.path.join(log_dir, f"{self._base_name}.log")
         super().__init__(log_file, encoding="utf-8")
 
@@ -303,15 +313,31 @@ class RotatingAscendFileHandler(logging.FileHandler):
 
 _file_logging_configured = False
 _file_handler: logging.Handler | None = None
+_file_configured_dir: str | None = None
 
 
-def _setup_file_logging(log_dir: str | None = None) -> None:
-    global _file_logging_configured, _file_handler
-    if _file_logging_configured:
-        return
+def _close_file_handler() -> None:
+    global _file_handler, _file_logging_configured, _file_configured_dir
+    if _file_handler is not None:
+        for name in ("vllm", "vllm_ascend"):
+            logging.getLogger(name).removeHandler(_file_handler)
+        _file_handler.close()
+    _file_handler = None
+    _file_logging_configured = False
+    _file_configured_dir = None
+
+
+def _setup_file_logging(
+    log_dir: str | None = None, instance_tag: str | None = None
+) -> None:
+    global _file_logging_configured, _file_handler, _file_configured_dir
     target_dir = log_dir or _LOG_DIR
+    if _file_logging_configured and _file_configured_dir == target_dir:
+        return
+    if _file_handler is not None:
+        _close_file_handler()
     os.makedirs(target_dir, exist_ok=True)
-    file_handler = RotatingAscendFileHandler(target_dir)
+    file_handler = RotatingAscendFileHandler(target_dir, instance_tag=instance_tag)
     vllm_logger = logging.getLogger("vllm")
     ascend_logger = logging.getLogger("vllm_ascend")
     log_level = logging.INFO
@@ -322,29 +348,43 @@ def _setup_file_logging(log_dir: str | None = None) -> None:
     vllm_logger.addHandler(file_handler)
     ascend_logger.addHandler(file_handler)
     _file_handler = file_handler
+    _file_configured_dir = target_dir
     _file_logging_configured = True
 
 
-def configure_ascend_file_logging() -> None:
-    global _file_logging_configured, _file_handler
-    log_dir = _LOG_DIR
+def _resolve_file_log_dir(lwd_config: Any = None) -> str:
+    fallback = _LOG_DIR
     try:
         from vllm_ascend.ascend_config import get_ascend_config
 
-        ascend_config = get_ascend_config()
-        log_dir = ascend_config.ascend_log_path
+        fallback = get_ascend_config().ascend_log_path
     except Exception:
         pass
-    if log_dir != _LOG_DIR:
-        vllm_logger = logging.getLogger("vllm")
-        ascend_logger = logging.getLogger("vllm_ascend")
-        if _file_handler is not None:
-            vllm_logger.removeHandler(_file_handler)
-            ascend_logger.removeHandler(_file_handler)
-            _file_handler.close()
-            _file_handler = None
-        _file_logging_configured = False
-    _setup_file_logging(log_dir)
+    try:
+        from vllm.lwd_log_file import lwd_run_directory
+
+        run_dir = lwd_run_directory(lwd_config)
+    except Exception:
+        run_dir = None
+    # All instances of one deployment on a device share the LWD run directory;
+    # keep the Ascend file log beside them so logs of a deployment stay together.
+    return run_dir or fallback
+
+
+def _resolve_instance_tag(lwd_config: Any = None) -> str | None:
+    try:
+        from vllm.lwd_log_file import lwd_instance_tag
+
+        return lwd_instance_tag(lwd_config)
+    except Exception:
+        return None
+
+
+def configure_ascend_file_logging(lwd_config: Any = None) -> None:
+    _setup_file_logging(
+        _resolve_file_log_dir(lwd_config),
+        _resolve_instance_tag(lwd_config),
+    )
 
 
 def configure_ascend_logging() -> None:

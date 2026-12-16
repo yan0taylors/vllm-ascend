@@ -203,7 +203,7 @@ class NPUWorker(WorkerBase):
         init_ascend_config(vllm_config)
         from vllm_ascend.logger import configure_ascend_file_logging
 
-        configure_ascend_file_logging()
+        configure_ascend_file_logging(getattr(vllm_config, "lwd_config", None))
         check_ascend_device_type()
 
         super().__init__(

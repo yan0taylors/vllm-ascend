@@ -168,12 +168,56 @@ class TestLoggerModule(TestBase):
                 self.assertTrue(os.path.exists(log_dir))
 
                 base = os.path.basename(new_handler.baseFilename)  # type: ignore[attr-defined]
-                pattern = r"^vllm_ascend_\d{8}_\d{6}_\d+\.log$"
+                pattern = r"^vllm_ascend_\d{8}_\d{6}_.+_\d+\.log$"
                 self.assertTrue(re.match(pattern, base), f"Filename '{base}' does not match pattern")
 
                 vllm_logger.removeHandler(new_handler)
         finally:
             logger_module._file_logging_configured = False
+
+    def test_rotating_handler_name_includes_instance_tag(self):
+        import os
+        import tempfile
+
+        from vllm_ascend.logger import RotatingAscendFileHandler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            handler = RotatingAscendFileHandler(tmpdir, instance_tag="edge-i2-host-a")
+            try:
+                base = os.path.basename(handler.baseFilename)
+                self.assertIn("_edge-i2-host-a_", base)
+            finally:
+                handler.close()
+
+    def test_file_logging_uses_lwd_run_directory(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        import vllm_ascend.logger as logger_module
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logger_module._close_file_handler()
+            vllm_logger = logging.getLogger("vllm")
+            if not vllm_logger.handlers:
+                vllm_logger.addHandler(logging.StreamHandler())
+            try:
+                old_dir = os.path.join(tmpdir, "default")
+                logger_module._setup_file_logging(old_dir)
+                old_handler = logger_module._file_handler
+                shared_dir = os.path.join(tmpdir, "shared-run")
+                with patch(
+                    "vllm.lwd_log_file.lwd_run_directory",
+                    return_value=shared_dir,
+                    create=True,
+                ):
+                    logger_module.configure_ascend_file_logging()
+                handler = logger_module._file_handler
+                self.assertIsNotNone(handler)
+                self.assertEqual(os.path.dirname(handler.baseFilename), shared_dir)
+                self.assertNotIn(old_handler, vllm_logger.handlers)
+            finally:
+                logger_module._close_file_handler()
 
     def test_rotating_handler_rotates_on_size(self):
         import os
