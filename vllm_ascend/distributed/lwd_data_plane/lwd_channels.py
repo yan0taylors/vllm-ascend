@@ -31,7 +31,7 @@ import torch.distributed as dist
 from vllm.config import get_current_vllm_config
 from vllm.distributed.lwd import LwdChannelEndpoints, LwdParallelGroupsSpec
 from vllm.distributed.parallel_state import get_world_group
-from vllm.logger import logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_channel_probe import (
     LWD_PROBE_TIMEOUT_S,
@@ -102,7 +102,7 @@ def lwd_init_channels() -> None:
     # broadcast is issued on the compute stream at injection time, FIFO with
     # the forward TP collectives, so the two cannot interleave.
     _LWD_CHANNELS_INITIALIZED = True
-    logger.info(
+    lwd_file_logger.info(
         "[LWD] data-plane channels created for %s (my_rank=%d, endpoints=%s)",
         spec.channel_endpoints,
         my_rank,
@@ -224,7 +224,7 @@ def lwd_warm_up_channels() -> None:
                 skipped = [f"{ep.connection_id}/{ch.value}" for ep, ch in planned[index + 1 :]]
                 break
             if result.outcome is _ProbeOutcome.OK:
-                logger.info(
+                lwd_file_logger.info(
                     "[LWD] data-plane warmup done: connection=%s channel=%s my_rank=%d peer=%d",
                     connection,
                     channel,
@@ -240,7 +240,7 @@ def lwd_warm_up_channels() -> None:
                 skipped = [f"{ep.connection_id}/{ch.value}" for ep, ch in planned[index + 1 :]]
                 break
     if skipped:
-        logger.warning(
+        lwd_logger.warning(
             "[LWD] channel probe aborted; %d channel(s) left unprobed: %s",
             len(skipped),
             ", ".join(skipped),
@@ -249,7 +249,7 @@ def lwd_warm_up_channels() -> None:
     # channels; every rank (endpoints and non-endpoints) must reach this.
     if not lwd_probe_aggregate(not failures, get_world_group().cpu_group):
         detail = "; ".join(failures) or "remote rank(s) reported probe failure"
-        logger.error("[LWD] channel probe failed: %s", detail)
+        lwd_logger.error("[LWD] channel probe failed: %s", detail)
         if not aborted:
             # All ops completed and the groups are healthy: roll back for a
             # clean restart.  (On TIMEOUT/raise the groups' state is unknown
@@ -320,7 +320,7 @@ def lwd_destroy_channels() -> None:
         try:
             dist.destroy_process_group(group)
         except Exception:
-            logger.warning("[LWD] failed to destroy the data-plane group for %s %s", connection, channel.value)
+            lwd_logger.warning("[LWD] failed to destroy the data-plane group for %s %s", connection, channel.value)
     _LWD_CHANNEL_GROUPS.clear()
     _LWD_CHANNEL_STREAMS.clear()
     _LWD_ENDPOINTS = ()

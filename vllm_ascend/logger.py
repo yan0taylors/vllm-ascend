@@ -71,6 +71,11 @@ def _iter_logger_names(prefix: str | None = None) -> list[str]:
     return names
 
 
+def _is_lwd_handler(handler: logging.Handler) -> bool:
+    """LWD file handlers carry their own level and must not follow ascend_log."""
+    return type(handler).__name__ == "LwdLogFileHandler"
+
+
 def _set_logger_tree_level(prefix: str, level: int) -> None:
     logging.getLogger(prefix).setLevel(level)
     dotted = prefix + "."
@@ -131,6 +136,8 @@ def apply_ascend_log_level(
     ascend.setLevel(default_level)
     ascend.propagate = False
     for h in ascend.handlers:
+        if _is_lwd_handler(h):
+            continue
         if h.level > logging.DEBUG:
             h.setLevel(logging.DEBUG)
 
@@ -147,9 +154,13 @@ def apply_ascend_log_level(
 
     if needs_debug:
         for h in logging.root.handlers:
+            if _is_lwd_handler(h):
+                continue
             if h.level > logging.DEBUG:
                 h.setLevel(logging.DEBUG)
         for h in vllm_logger.handlers:
+            if _is_lwd_handler(h):
+                continue
             if h.level > logging.DEBUG:
                 h.setLevel(logging.DEBUG)
 
@@ -282,8 +293,10 @@ def _setup_file_logging(log_dir: str | None = None) -> None:
     vllm_logger = logging.getLogger("vllm")
     ascend_logger = logging.getLogger("vllm_ascend")
     log_level = logging.INFO
-    if vllm_logger.handlers:
-        log_level = vllm_logger.handlers[0].level
+    for handler in vllm_logger.handlers:
+        if not _is_lwd_handler(handler):
+            log_level = handler.level
+            break
     file_handler.setLevel(log_level)
     file_handler.setFormatter(AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT))
     vllm_logger.addHandler(file_handler)
@@ -322,7 +335,7 @@ def configure_ascend_logging() -> None:
     This approach is safe for upstream tests and multiprocessing.
     """
     ascend_logger = logging.getLogger("vllm_ascend")
-    if ascend_logger.handlers:
+    if any(not _is_lwd_handler(handler) for handler in ascend_logger.handlers):
         return
 
     # Parse stream parameter
