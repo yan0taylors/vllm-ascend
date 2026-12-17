@@ -23,7 +23,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
@@ -160,7 +160,7 @@ class LwdCloudWorker(LwdWorkerBase):
             _ENDPOINT_WORKER = self
             self._lwd_init_lwd_host_stager()
             self._start_lwd_early_recv_thread()
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[Lwd][pre-recv] worker local_rank=%d global_rank=%d dp_idx=%d endpoint=%s hidden=%d",
             self.rank,
             global_rank,
@@ -198,7 +198,7 @@ class LwdCloudWorker(LwdWorkerBase):
         layer_names = [
             n for n, _ in model.named_modules() if n.count("layers.") == 1 and n.endswith(tuple("0123456789"))
         ]
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[Lwd][cloud-model] loaded layers=%s first=%s last=%s "
             "(config pp=%d tp=%d, my rank=%d) — full load should cover every layer from 0",
             len(layers) if layers is not None else "?",
@@ -322,7 +322,7 @@ class LwdCloudWorker(LwdWorkerBase):
         # The engine fetches this MQ's handle through
         # lwd_early_recv_done_handle over collective_rpc once the executor
         # is up, so the vllm executor stays free of LWD plumbing.
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[Lwd][pre-recv] comm thread starting rank=%d hint MQ=%s",
             self.rank,
             "attached" if any(mq is not None for mq in self._irecv_hint_mqs.values()) else "none",
@@ -462,7 +462,7 @@ class LwdCloudWorker(LwdWorkerBase):
         # The current device is thread-local state; the comm thread must
         # set it once itself (or the irecv lands on card 0)
         torch.npu.set_device(self.device)
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[Lwd][pre-recv] comm thread up rank=%d device=%s hint MQ=%s",
             self.rank,
             self.device,

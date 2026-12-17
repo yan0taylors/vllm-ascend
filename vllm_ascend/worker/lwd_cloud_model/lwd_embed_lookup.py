@@ -25,7 +25,7 @@ import random
 
 import torch
 import torch.distributed as dist
-from vllm.lwd_logger import lwd_logger
+from vllm.lwd_logger import lwd_file_logger
 
 LWD_NO_EMBED_ROW = -1
 """Id reported for an embedding row no table row matches."""
@@ -91,7 +91,7 @@ class LwdEmbedLookup:
         self._digests, order = torch.sort(digests, stable=True)
         self._rows = order.to(torch.int64)
         shared = int((self._digests[1:] == self._digests[:-1]).sum()) if num_local > 1 else 0
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[engram] embed lookup: %d local rows from id %d, hidden %d, %d sharing a digest",
             num_local,
             vocab_start,
