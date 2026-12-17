@@ -8,13 +8,13 @@ from vllm.distributed.parallel_state import (
     get_world_group,
     init_model_parallel_group,
 )
-from vllm.logger import logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 
 if TYPE_CHECKING:
-    from vllm.config.lwd import LwdConfig
     from vllm.config import EngramConfig
+    from vllm.config.lwd import LwdConfig
 
 # Currently, mc2 op need their own group coordinator.
 _MC2: GroupCoordinator | None = None
@@ -79,7 +79,7 @@ def init_ascend_model_parallel(
     # native intra-instance groups (MC2 in particular, which quantized MoE
     # methods require). Fall through to the regular group layout for those.
     if lwd_config is not None:
-        logger.info("[LWD] data_plane_comm=host: build intra-instance groups only")
+        lwd_file_logger.info("[LWD] data_plane_comm=host: build intra-instance groups only")
     global_tp_size = parallel_config.tensor_parallel_size
     global_dp_size = parallel_config.data_parallel_size
     global_pp_size = parallel_config.pipeline_parallel_size
@@ -242,7 +242,7 @@ def _lwd_init_ascend_model_parallel(lwd_config: "LwdConfig", backend: str) -> No
         probe = torch.zeros(1, device="npu")
         torch.distributed.all_reduce(probe, group=_MC2.device_group)
     except Exception:
-        logger.exception(
+        lwd_logger.exception(
             "[LWD] MC2 eager init failed world_rank=%d local_rank=%d groups=%s device=%s",
             torch.distributed.get_rank(),
             local_rank,
@@ -250,7 +250,7 @@ def _lwd_init_ascend_model_parallel(lwd_config: "LwdConfig", backend: str) -> No
             torch.npu.current_device(),
         )
         raise
-    logger.info(
+    lwd_file_logger.info(
         "[LWD] MC2 eager init complete world_rank=%d local_rank=%d groups=%s device=%s",
         torch.distributed.get_rank(),
         local_rank,
