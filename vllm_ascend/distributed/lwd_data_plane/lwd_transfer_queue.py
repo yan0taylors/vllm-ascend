@@ -15,7 +15,7 @@ from vllm.distributed.lwd.lwd_transfer_queue import (
     lwd_scramble_seed_for,
 )
 from vllm.distributed.lwd.lwd_types import LwdChannelType, LwdTransferRequest
-from vllm.logger import logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_observability import lwd_observability
 
 from vllm_ascend.distributed.lwd_data_plane import lwd_channels
@@ -142,7 +142,7 @@ class LwdTransferQueue(LwdBaseTransferQueue):
             )
         tensor = req.tensor
         assert tensor is not None
-        logger.debug(
+        lwd_logger.debug(
             "[lwd-comm] SEND post channel=%s my_rank=%d peer=%s group_ranks=%s shape=%s dtype=%s op=isend",
             self.channel_type,
             dist.get_rank(),
@@ -171,7 +171,7 @@ class LwdTransferQueue(LwdBaseTransferQueue):
                 self.channel_type,
                 self.connection,
             )
-        logger.debug(
+        lwd_logger.debug(
             "[lwd-comm] RECV post channel=%s my_rank=%d src=%s group_ranks=%s num_elements=%d aux_elements=%d op=irecv",
             self.channel_type,
             dist.get_rank(),
@@ -215,13 +215,13 @@ class LwdTransferQueue(LwdBaseTransferQueue):
         started = time.monotonic()
         for handle in handles:
             handle.wait()
-        logger.debug(
+        lwd_logger.debug(
             "[Lwd][perf] bridge-wait op=%s ch=%s dur=%.2fms",
             self.op,
             self.channel_type,
             (time.monotonic() - started) * 1000,
         )
-        logger.debug(
+        lwd_logger.debug(
             "[lwd-comm] DONE channel=%s my_rank=%d handles=%d",
             self.channel_type,
             dist.get_rank(),
