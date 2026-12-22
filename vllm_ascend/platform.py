@@ -27,7 +27,6 @@ from uuid import uuid4
 import torch
 import vllm.envs as envs_vllm
 from vllm.logger import logger
-from vllm.lwd_logger import lwd_logger
 from vllm.platforms import Platform, PlatformEnum
 
 # todo: please remove it when solve cuda hard code in vllm
@@ -959,7 +958,7 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         # FA3 is selected directly in get_attn_backend_cls when RL training
         # consistency is enabled, so it does not depend on this field.
         if getattr(att_config, "backend", None) is not None:
-            lwd_logger.info(
+            logger.info(
                 "User specified attention backend '%s'. Note that Ascend NPU "
                 "will use its registered plugin backend instead. Resetting to None.",
                 att_config.backend,
@@ -1046,7 +1045,7 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
     # ==================== 11. VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS ====================
     if envs_vllm.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS < 1836:
         envs_vllm.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS = 3000
-        lwd_logger.info(
+        logger.info(
             "The timeout interval of the HCCL operator is 1836s. Timeout in "
             "seconds for execute_model RPC calls in multiprocessing must be "
             "greater than 1836s, Set VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000"
@@ -1331,7 +1330,7 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
         )
 
     if enforce_eager:
-        lwd_logger.info("Compilation disabled, using eager mode by default")
+        logger.info("Compilation disabled, using eager mode by default")
         compilation_config.mode = CompilationMode.NONE
         if compilation_config.splitting_ops is None:
             compilation_config.splitting_ops = []
@@ -1353,7 +1352,7 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
         cudagraph_mode = (
             CUDAGraphMode.PIECEWISE if compilation_config.mode == CompilationMode.VLLM_COMPILE else CUDAGraphMode.NONE
         )
-        lwd_logger.info_once(
+        logger.info_once(
             "Encoder-decoder models don't support %s, fallback to %s.",
             compilation_config.cudagraph_mode,
             cudagraph_mode,
@@ -1460,7 +1459,7 @@ def _setup_compile_backend(
         # Don't split the FX graph for static kernel; it would compile multiple times.
         compilation_config.splitting_ops = []
     else:
-        lwd_logger.info("cudagraph_mode %s is unsupported on NPU; falling back to NONE.", compilation_config.cudagraph_mode)
+        logger.info("cudagraph_mode %s is unsupported on NPU; falling back to NONE.", compilation_config.cudagraph_mode)
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         compilation_config.mode = CompilationMode.NONE
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
@@ -1670,7 +1669,7 @@ def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
         ):
             npu_alloc_configs += ",expandable_segments:True"
         os.environ["PYTORCH_NPU_ALLOC_CONF"] = npu_alloc_configs
-        lwd_logger.info("Set PYTORCH_NPU_ALLOC_CONF=%s", npu_alloc_configs)
+        logger.info("Set PYTORCH_NPU_ALLOC_CONF=%s", npu_alloc_configs)
 
 
 def _disable_expandable_segments() -> None:
@@ -1687,7 +1686,7 @@ def _disable_expandable_segments() -> None:
     updated_configs = ",".join(filtered_configs)
     if updated_configs != npu_alloc_configs:
         os.environ["PYTORCH_NPU_ALLOC_CONF"] = updated_configs
-        lwd_logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
+        logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
 
 
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str) -> bool:

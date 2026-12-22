@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from pydantic import ConfigDict, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
-from vllm.lwd_logger import lwd_logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
@@ -305,7 +304,7 @@ class EplbConfig:
     @model_validator(mode="after")
     def _validate_config(self):
         if self.expert_map_path is not None:
-            lwd_logger.info("The expert_map is %s", self.expert_map_path)
+            logger.info("The expert_map is %s", self.expert_map_path)
             if self.expert_map_path[-5:] != ".json":
                 raise TypeError("The expert_map is not json.")
             if not (os.path.exists(self.expert_map_path) and os.access(self.expert_map_path, os.R_OK)):
@@ -334,8 +333,8 @@ class EplbConfig:
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
 
-        lwd_logger.info("Dynamic EPLB is %s", self.dynamic_eplb)
-        lwd_logger.info("The number of redundant experts is %s", self.num_redundant_experts)
+        logger.info("Dynamic EPLB is %s", self.dynamic_eplb)
+        logger.info("The number of redundant experts is %s", self.num_redundant_experts)
         return self
 
 
@@ -1126,7 +1125,7 @@ class AscendConfig:
         dump_config_file_path = os.path.join(dump_config_dir, "msprobe_dump_config.json")
         with open(dump_config_file_path, "w", encoding="utf-8") as file:
             json.dump(dump_config, file, ensure_ascii=False, indent=2)
-        lwd_logger.info("Materialized additional_config.dump_config to file: %s", dump_config_file_path)
+        logger.info("Materialized additional_config.dump_config to file: %s", dump_config_file_path)
         return dump_config_file_path
 
     @classmethod
@@ -1396,7 +1395,7 @@ class FinegrainedTPConfig:
             if module_tp_size > 1 and vc.parallel_config.data_parallel_size % module_tp_size != 0:
                 raise AssertionError("finegrained tp sizes must divide by data_parallel_size.")
         if any(size > 1 for size in module_tp_sizes) and enabled_configs:
-            lwd_logger.info("finegrained_tp_config enabled: %s", ", ".join(enabled_configs))
+            logger.info("finegrained_tp_config enabled: %s", ", ".join(enabled_configs))
 
 
 @config
@@ -1419,7 +1418,7 @@ class XliteGraphConfig:
 
         if spec := vllm_config.speculative_config:
             # only support speculative methods with a sequential causal chain, e.g., `bonus_token, mtp_1, mtp_2, ...`
-            lwd_logger.info_once("xlite graph only supports MTP speculative methods, current method: %s.", spec.method)
+            logger.info_once("xlite graph only supports MTP speculative methods, current method: %s.", spec.method)
             if (meth := str(spec.method)) not in ("mtp", "draft_model", "extract_hidden_states"):
                 raise RuntimeError("xlite graph only supports SpecDecode with a sequential causal chain.")
             if meth in ("eagle3", "extract_hidden_states", "dflash", "dspark"):

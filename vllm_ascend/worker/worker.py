@@ -49,7 +49,6 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group
 from vllm.logger import logger
-from vllm.lwd_logger import lwd_logger
 from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -635,7 +634,7 @@ class NPUWorker(WorkerBase):
             dram_limit_bytes=dram_limit_bytes,
             keep_device_kv_cache=sparse_kv_offload_config.keep_device_kv_cache,
         )
-        lwd_logger.info_once(
+        logger.info_once(
             "Sparse KV offload memory plan: npu_limit=%d blocks, "
             "dram_limit=%d blocks, workload_limit=%d blocks, "
             "final=%d blocks (%s limited), planner=%.2f GiB, "
@@ -682,7 +681,7 @@ class NPUWorker(WorkerBase):
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             with set_current_vllm_config(self.vllm_config):
                 self.model_runner.profile_run(randomize_inputs=randomize_inputs)
-            lwd_logger.info(
+            logger.info(
                 "Initial free memory %.2f GiB, reserved %.2f GiB for KV Cache "
                 "as specified by kv_cache_memory_bytes, skipping memory profiling. "
                 "This does not respect the gpu_memory_utilization config. "
@@ -752,7 +751,7 @@ class NPUWorker(WorkerBase):
                 num_layers, num_buffer_assignments, factor = memory_info
             if factor != 1.0:
                 self.available_kv_cache_memory_bytes = int(self.available_kv_cache_memory_bytes * factor)
-                lwd_logger.info(
+                logger.info(
                     "Layerwise KV cache reuse maps %d layers onto %d buffer assignments; "
                     "scale logical KV budget by %.3f.",
                     num_layers,
@@ -761,7 +760,7 @@ class NPUWorker(WorkerBase):
                 )
 
         logger.debug(profile_result)
-        lwd_logger.info_once(
+        logger.info_once(
             "Available KV cache memory: %.2f GiB", GiB(self.available_kv_cache_memory_bytes), scope="local"
         )
         self.available_kv_cache_memory_bytes = self._apply_kv_offload_decode_memory_constraints(
@@ -852,7 +851,7 @@ class NPUWorker(WorkerBase):
             bytes_per_block = max(bytes_per_block, group_pages)
         if bytes_per_block > 0 and sum_pages > bytes_per_block:
             scale = bytes_per_block / sum_pages
-            lwd_logger.info(
+            logger.info(
                 "Ascend per-layer KV layout scales the multi-group budget by %.4f "
                 "(%d bytes/block over %d total page bytes) so per-layer "
                 "buffers fit within device memory.",
@@ -1013,7 +1012,7 @@ class NPUWorker(WorkerBase):
                     warmup_sizes.append(compile_range.end)
 
         for size in sorted(warmup_sizes, reverse=True):
-            lwd_logger.info("Compile and warming up model for size %d", size)
+            logger.info("Compile and warming up model for size %d", size)
             self.model_runner._dummy_run(size)
 
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
@@ -1063,7 +1062,7 @@ class NPUWorker(WorkerBase):
                 f"After warmup: torch reserved memory {format_gib(torch.npu.memory_reserved())} GiB, "
                 f"torch allocated memory {format_gib(torch.npu.memory_allocated())} GiB."
             )
-            lwd_logger.info(msg)
+            logger.info(msg)
 
             if suggested_to_requested > 0:
                 maybe_save_startup_plan(self, suggested_to_requested)

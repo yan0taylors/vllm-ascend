@@ -18,7 +18,6 @@ from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import BatchDescriptor, get_forward_context
 from vllm.logger import logger
-from vllm.lwd_logger import lwd_logger
 from vllm.platforms import current_platform
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -250,7 +249,7 @@ class ACLGraphWrapper:
                         "dcci_after_kernel_end": [".*"],
                     },
                 )
-                lwd_logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
+                logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
 
             # here we always use weak ref for the workspaces
             # to save memory
@@ -299,7 +298,7 @@ class ACLGraphWrapper:
             self._updatable_graph_replay(forward_context, entry.aclgraph)
         else:
             entry.aclgraph.replay()
-        lwd_logger.info_once("ACL graph replay is active (logged once).")
+        logger.info_once("ACL graph replay is active (logged once).")
         return entry.output
 
     def _updatable_graph_replay(
