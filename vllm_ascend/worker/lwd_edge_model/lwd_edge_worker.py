@@ -139,7 +139,7 @@ class LwdEdgeWorker(LwdWorkerBase):
             )
             return self.model_runner.execute_lwd_embed(lwd_batch.seqno, batch_meta, scheduler_output)
         if lwd_batch.batch_type == LwdBatchType.LWD_UNEMBED:
-            lwd_logger.debug(
+            lwd_logger.info(
                 "[Lwd][edge-worker] UNEMBED seqno=%d reqs=%d accepted=%d num_elements=%d",
                 lwd_batch.seqno,
                 len(batch_meta.req_ids),
