@@ -53,6 +53,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, ForwardContext, get_forward_context
 from vllm.logger import logger
+from vllm.lwd_logger import lwd_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.model_loader import get_model
@@ -4707,7 +4708,7 @@ class NPUModelRunner(GPUModelRunner):
         start_nz_warm_thread("thread")
 
         load_model_start_time = time.perf_counter()
-        logger.info("Starting to load model %s...", self.model_config.model)
+        lwd_logger.info("Starting to load model %s...", self.model_config.model)
 
         if self.ascend_config.mix_placement:
             # TODO: Enabling the mix placement in deepseek_v2.py
@@ -4735,7 +4736,7 @@ class NPUModelRunner(GPUModelRunner):
                     self._has_sinks = True
                     break
             if self.drafter:
-                logger.info("Loading drafter model...")
+                lwd_logger.info("Loading drafter model...")
                 with get_tp_context(self.drafter), self._jit_warmup_window():
                     self.drafter.load_model(self.model)
 
@@ -4797,7 +4798,7 @@ class NPUModelRunner(GPUModelRunner):
             if self.lora_config:
                 self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
         self.model_memory_usage = m.consumed_memory
-        logger.info("Loading model weights took %.4f GB", m.consumed_memory / float(2**30))
+        lwd_logger.info("Loading model weights took %.4f GB", m.consumed_memory / float(2**30))
 
         get_offloader().post_init()
         if self.sparse_kv_offload_enabled and self.sparse_kv_offload_config.use_fused_copy_sfa:
@@ -4885,7 +4886,7 @@ class NPUModelRunner(GPUModelRunner):
         join_nz_warm_thread()
 
         load_model_total_time = time.perf_counter() - load_model_start_time
-        logger.info(
+        lwd_logger.info(
             "Model runner load_model total time: %.2f seconds",
             load_model_total_time,
         )

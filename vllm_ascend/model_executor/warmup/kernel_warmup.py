@@ -27,6 +27,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import logger
+from vllm.lwd_logger import lwd_logger
 from vllm.triton_utils import HAS_TRITON
 
 if TYPE_CHECKING:
@@ -165,7 +166,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
     if not enable_jit_warmup:
         return
 
-    logger.info("JIT kernel warmup starting.")
+    lwd_logger.info("JIT kernel warmup starting.")
     start = time.perf_counter()
     registry = worker.model_runner.jit_warmup_registry
 
@@ -195,4 +196,4 @@ def kernel_warmup(worker: NPUWorker) -> None:
             time.perf_counter() - start,
         )
         raise
-    logger.info("JIT kernel warmup finished in %.2fs.", time.perf_counter() - start)
+    lwd_logger.info("JIT kernel warmup finished in %.2fs.", time.perf_counter() - start)

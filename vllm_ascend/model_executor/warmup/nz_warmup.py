@@ -17,6 +17,7 @@ from typing import Any
 
 import torch
 from vllm.logger import logger
+from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import maybe_trans_nz
@@ -39,7 +40,7 @@ def warm_nz_format_cast(tag: str) -> None:
         scratch = maybe_trans_nz(torch.zeros((256, 256), dtype=torch.int8, device="npu"))
         torch.npu.synchronize()
         del scratch
-        logger.info("NZ format-cast %s warmup complete in %.3fs.", tag, time.perf_counter() - start)
+        lwd_logger.info("NZ format-cast %s warmup complete in %.3fs.", tag, time.perf_counter() - start)
     except Exception:
         logger.warning("NZ format-cast warmup skipped", exc_info=True)
 

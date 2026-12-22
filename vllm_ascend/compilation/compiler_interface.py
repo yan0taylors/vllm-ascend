@@ -32,6 +32,7 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
 from vllm.logger import logger
+from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
 from vllm_ascend.utils import COMPILATION_PASS_KEY
@@ -226,7 +227,7 @@ def npugraph_ex_compile(
                         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
                         with open(cache_path, "w") as f:
                             f.write(py_code)
-                        logger.info("Saved compiled graph to cache: %s", cache_path)
+                        lwd_logger.info("Saved compiled graph to cache: %s", cache_path)
             return compiled_gm
 
         nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
@@ -276,7 +277,7 @@ class AscendCompiler(CompilerInterface):
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
         }
-        logger.info("AscendCompiler hash factors: %s", factors)
+        lwd_logger.info("AscendCompiler hash factors: %s", factors)
         return sha256(str(factors).encode(), usedforsecurity=False).hexdigest()[:10]
 
     def initialize_cache(self, cache_dir: str, disable_cache: bool = False, prefix: str = "") -> None:
@@ -385,7 +386,7 @@ class AscendCompiler(CompilerInterface):
             py_code = f.read()
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
-        logger.info("Loaded npugraph_ex compilation cache from %s", path)
+        lwd_logger.info("Loaded npugraph_ex compilation cache from %s", path)
         compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
 
         # The saved code was compiled from the graph after make_graph_return_tuple mutated it
