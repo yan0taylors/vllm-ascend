@@ -1090,7 +1090,8 @@ class LwdCloudWorker(LwdWorkerBase):
 
     def _lwd_cloud_flush_finished(self, finished_req_ids: list[str]) -> None:
         """Release runner bookkeeping and all host-stage request storage."""
-        lwd_logger.info("[Lwd][cloud-worker] flush finished reqs=%s", list(finished_req_ids))
+        if get_tensor_model_parallel_rank() == 0:
+            lwd_logger.info("[Lwd][cloud-worker] flush finished reqs=%s", list(finished_req_ids))
         self.model_runner.lwd_release_finished(finished_req_ids)
         if self._lwd_stager is None:
             return
