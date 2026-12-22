@@ -37,7 +37,7 @@ import random
 import numpy as np
 import torch
 import torch.distributed as dist
-from vllm.lwd_logger import lwd_file_logger
+from vllm.lwd_logger import lwd_logger
 
 LWD_NO_EMBED_ROW = -1
 """Id reported for an embedding row no table row matches."""
@@ -97,7 +97,7 @@ class LwdEmbedLookup:
         )
         self._num_local = min(weight.shape[0], max(0, vocab_size - vocab_start))
         self._device_digests, self._device_ids = self._replicated_index()
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[engram] embed lookup: %d local rows from id %d, hidden %d, %d index rows",
             self._num_local,
             vocab_start,

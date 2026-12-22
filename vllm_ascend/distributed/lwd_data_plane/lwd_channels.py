@@ -31,7 +31,7 @@ import torch.distributed as dist
 from vllm.config import get_current_vllm_config
 from vllm.distributed.lwd import LwdChannelEndpoints, LwdParallelGroupsSpec
 from vllm.distributed.parallel_state import get_world_group
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_channel_probe import (
     LWD_PROBE_TIMEOUT_S,
@@ -102,7 +102,7 @@ def lwd_init_channels() -> None:
     # broadcast is issued on the compute stream at injection time, FIFO with
     # the forward TP collectives, so the two cannot interleave.
     _LWD_CHANNELS_INITIALIZED = True
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD] data-plane channels created for %s (my_rank=%d, endpoints=%s)",
         spec.channel_endpoints,
         my_rank,
@@ -224,7 +224,7 @@ def lwd_warm_up_channels() -> None:
                 skipped = [f"{ep.connection_id}/{ch.value}" for ep, ch in planned[index + 1 :]]
                 break
             if result.outcome is _ProbeOutcome.OK:
-                lwd_file_logger.info(
+                lwd_logger.info(
                     "[LWD] data-plane warmup done: connection=%s channel=%s my_rank=%d peer=%d",
                     connection,
                     channel,

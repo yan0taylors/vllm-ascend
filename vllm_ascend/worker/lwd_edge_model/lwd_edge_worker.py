@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.sched.output import LwdBatchType
 from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
 from vllm.v1.outputs import ModelRunnerOutput
@@ -57,7 +57,7 @@ class LwdEdgeWorker(LwdWorkerBase):
             worker=self,
         )
         self._init_lwd_data_plane()
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[lwd-edge] worker ready: duplex channels (UP/DOWN) initialized on global rank=%d",
             self.rank,
         )
@@ -111,7 +111,7 @@ class LwdEdgeWorker(LwdWorkerBase):
         # fail unpacking at the final norm. Skip entirely.
         from vllm.v1.worker.worker_base import CompilationTimes
 
-        lwd_file_logger.info("[lwd-edge] skip model warmup/capture (forward is hijacked by LWD)")
+        lwd_logger.info("[lwd-edge] skip model warmup/capture (forward is hijacked by LWD)")
         return CompilationTimes(language_model=0.0, encoder=0.0)
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:

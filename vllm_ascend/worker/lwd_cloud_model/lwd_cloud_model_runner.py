@@ -20,7 +20,7 @@ import torch
 import torch.distributed as dist
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import parse_edge_id
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -199,7 +199,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             self.max_num_reqs,
             self.num_spec_tokens,
         )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] cloud Engram inputs: %d layers x %d hash columns, lookback %d",
             engram_dims.num_layers,
             engram_dims.num_hash_cols,
